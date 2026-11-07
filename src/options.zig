@@ -69,6 +69,13 @@ pub const Options = struct {
     /// it, the signature of a swallowed cancellation. The report prints the
     /// stack trace of the delivery and of the park, once per task.
     debug_cancel: bool = build_options.debug_cancel,
+    /// Fill each task stack with a pattern when a task gets it, and find the
+    /// lowest word the task overwrote when the stack comes back, so that
+    /// `StackPool.highWater` reports the deepest stack use. Every hand-out
+    /// then writes the whole committed region, which makes it resident, so
+    /// this is for measuring `RuntimeOptions.stack_pool.committed_size`, not
+    /// for production.
+    stack_high_water: bool = build_options.stack_high_water,
 };
 
 /// The resolved configuration. A `-fsingle-threaded` build has only one
