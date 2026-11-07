@@ -20,6 +20,11 @@ All notable changes to this project will be documented in this file.
   the driver, for example to have it cancel one of its operations, without parking an
   `ev.Async` in the queue. Added the `zio.Interruptible` error set.
 
+- Added the `stack_high_water` option (`-Dstack_high_water=true`, or in `zio_options`).
+  Turned on, each stack is filled with a pattern when a task gets it, and
+  `StackPool.highWater` reports the deepest stack use seen, to size
+  `RuntimeOptions.stack_pool.committed_size` from a measurement.
+
 ### Changed
 
 - Tasks are allocated with the runtime's allocator instead of a mutex-protected pool
