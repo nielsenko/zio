@@ -50,6 +50,28 @@ fn posixClockId(clock: Clock) ?posix.system.clockid_t {
     };
 }
 
+/// Darwin's mach time base, numerator above denominator, once read.
+var darwin_time_base: std.atomic.Value(u64) = .init(0);
+
+/// Mach ticks in nanoseconds. CLOCK_UPTIME_RAW and CLOCK_MONOTONIC_RAW are
+/// these ticks, but libc's clock_gettime asks the kernel for the time base
+/// on each read.
+fn darwinNs(ticks: u64) TimeInt {
+    var base = darwin_time_base.load(.monotonic);
+    if (base == 0) {
+        var info: std.c.mach_timebase_info_data = undefined;
+        if (std.c.mach_timebase_info(&info) != 0 or info.denom == 0) {
+            std.debug.panic("now: call to mach_timebase_info failed", .{});
+        }
+        base = @as(u64, info.numer) << 32 | info.denom;
+        darwin_time_base.store(base, .monotonic);
+    }
+    const numer: u32 = @truncate(base >> 32);
+    const denom: u32 = @truncate(base);
+    if (numer == denom) return @intCast(ticks);
+    return @intCast(@as(u128, ticks) * numer / denom);
+}
+
 pub fn now(clock: Clock) Timestamp {
     switch (builtin.os.tag) {
         .windows => {
@@ -85,6 +107,12 @@ pub fn now(clock: Clock) Timestamp {
             }
         },
         else => {
+            if (is_darwin and (clock == .awake or clock == .boot)) {
+                return .fromNanoseconds(darwinNs(if (clock == .awake)
+                    std.c.mach_absolute_time()
+                else
+                    std.c.mach_continuous_time()));
+            }
             // An unsupported CPU-time clock reports zero, matching the
             // `std.Io.Clock` contract.
             const clock_id = posixClockId(clock) orelse return .zero;
@@ -223,5 +251,19 @@ pub fn sleep(duration: Duration) void {
                 }
             }
         },
+    }
+}
+
+test "now: Darwin's mach clocks read what clock_gettime reads" {
+    if (!is_darwin) return error.SkipZigTest;
+    for ([_]Clock{ .awake, .boot }) |clock| {
+        var tp: std.posix.system.timespec = undefined;
+        const id = posixClockId(clock).?;
+        try std.testing.expectEqual(0, std.posix.system.clock_gettime(id, &tp));
+        const before = Timestamp.fromTimespec(tp).value;
+        const mid = now(clock).value;
+        try std.testing.expectEqual(0, std.posix.system.clock_gettime(id, &tp));
+        const after = Timestamp.fromTimespec(tp).value;
+        try std.testing.expect(before <= mid and mid <= after);
     }
 }
