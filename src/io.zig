@@ -483,6 +483,26 @@ fn futexWakeImpl(_: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
 }
 
 fn operateImpl(_: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+    // Stream reads and writes skip operateInner, whose frame holds the
+    // locals of every operation and which each call would copy the
+    // operation into.
+    switch (operation) {
+        .net_read => |o| return .{ .net_read = result: {
+            break :result netReadOpImpl(o.socket_handle, o.data, o.control, .none, .awake) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                error.Timeout => unreachable,
+                else => |e| break :result e,
+            };
+        } },
+        .net_write => |o| return .{ .net_write = result: {
+            break :result netWriteOpImpl(o.socket_handle, o.header, o.data, o.splat, .none, .awake) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                error.Timeout => unreachable,
+                else => |e| break :result e,
+            };
+        } },
+        else => {},
+    }
     return operateInner(operation, .none, .awake) catch |err| switch (err) {
         error.Canceled => error.Canceled,
         error.Timeout => unreachable,
@@ -2363,14 +2383,7 @@ fn netBindIpImpl(_: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.n
 
     if (options.ip6_only) |ip6_only| {
         if (zio_addr.any.family != os_net.AF.INET6) return error.OptionUnsupported;
-        const value: c_int = @intFromBool(ip6_only);
-        // IPV6_V6ONLY optname: 26 on Linux, 27 on BSD/macOS/Windows.
-        const v6only: u32 = switch (builtin.os.tag) {
-            .linux => 26,
-            else => 27,
-        };
-        os_net.setsockopt(handle, os_net.IPPROTO.IPV6, v6only, std.mem.asBytes(&value)) catch
-            return error.OptionUnsupported;
+        os_net.setIp6Only(handle, ip6_only) catch return error.OptionUnsupported;
     }
 
     if (options.allow_broadcast) {

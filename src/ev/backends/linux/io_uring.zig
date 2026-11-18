@@ -8,6 +8,7 @@ const time = @import("../../../os/time.zig");
 const Duration = @import("../../../time.zig").Duration;
 const Clock = @import("../../../time.zig").Clock;
 const common = @import("../common.zig");
+const options = @import("../../../options.zig").options;
 const LoopState = @import("../../loop.zig").LoopState;
 const Completion = @import("../../completion.zig").Completion;
 const Queue = @import("../../queue.zig").Queue;
@@ -46,6 +47,7 @@ const NetBind = @import("../../completion.zig").NetBind;
 const NetListen = @import("../../completion.zig").NetListen;
 const NetConnect = @import("../../completion.zig").NetConnect;
 const NetAccept = @import("../../completion.zig").NetAccept;
+const NetRecvMulti = @import("../../completion.zig").NetRecvMulti;
 const NetRecv = @import("../../completion.zig").NetRecv;
 const NetSend = @import("../../completion.zig").NetSend;
 const NetRecvFrom = @import("../../completion.zig").NetRecvFrom;
@@ -96,6 +98,8 @@ pub const supports_recv_dontwait = true;
 
 pub fn capability(comptime op: Op) Support {
     return switch (op) {
+        // Needs the buffers of Loop.Options.recv_buffers.
+        .net_recv_multi => .maybe,
         // These opcodes postdate the minimum kernel accepted by ring setup and
         // are resolved from IORING_REGISTER_PROBE at runtime.
         .file_set_size, .process_wait => .maybe,
@@ -355,7 +359,9 @@ const AcceptHints = struct {
         return self.find(fd) != null;
     }
 
-    fn insert(self: *AcceptHints, fd: net.fd_t) void {
+    // Out of line, as the CQE loop calls both: the probes unroll over
+    // the whole table.
+    noinline fn insert(self: *AcceptHints, fd: net.fd_t) void {
         if (fd < 0) return;
         for (0..2) |_| {
             var i = home(fd);
@@ -371,7 +377,7 @@ const AcceptHints = struct {
         }
     }
 
-    fn remove(self: *AcceptHints, fd: net.fd_t) void {
+    noinline fn remove(self: *AcceptHints, fd: net.fd_t) void {
         var hole = self.find(fd) orelse return;
         var j = hole;
         while (true) {
@@ -413,14 +419,126 @@ test "AcceptHints: insert, find and remove across collisions" {
     try std.testing.expect(t.contains(100 + AcceptHints.size));
 }
 
+test "io_uring: a shared ring submits again what fails after another thread submitted it" {
+    if (options.io_uring_single_issuer) return error.SkipZigTest;
+    const E = linux.E;
+    const canceled = -@as(i32, @backingInt(E.CANCELED));
+    const fault = -@as(i32, @backingInt(E.FAULT));
+    const child = -@as(i32, @backingInt(E.CHILD));
+
+    const Loop = @import("../../loop.zig").Loop;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const engine = switch (loop.backend.engine) {
+        .io_uring => |*engine| engine,
+        .epoll => return error.SkipZigTest,
+    };
+
+    // This thread queues both, and another thread's enter submits them.
+    var read: Completion = .init(.net_recv);
+    var wait: Completion = .init(.process_wait);
+    engine.recordSubmitter(&read);
+    engine.recordSubmitter(&wait);
+    engine.recordEnter();
+    engine.enter_tid +%= 1;
+    try std.testing.expect(engine.submitterLeft(&read, canceled));
+    try std.testing.expect(engine.submitterLeft(&read, fault));
+    try std.testing.expect(!engine.submitterLeft(&read, child));
+    try std.testing.expect(!engine.submitterLeft(&read, -@as(i32, @backingInt(E.IO))));
+    try std.testing.expect(engine.submitterLeft(&wait, child));
+
+    // The second time, from this thread, the result stands.
+    engine.recordSubmitter(&read);
+    engine.recordEnter();
+    try std.testing.expect(!engine.submitterLeft(&read, canceled));
+    try std.testing.expect(!engine.submitterLeft(&read, fault));
+    // The wait is still the other thread's.
+    try std.testing.expect(engine.submitterLeft(&wait, child));
+
+    // A cancel zio asked for is the cancel the result reports.
+    engine.enter_tid +%= 1;
+    read.state.store(.{ .phase = .running, .cancel_requested = true }, .monotonic);
+    try std.testing.expect(!engine.submitterLeft(&read, canceled));
+}
+
+test "io_uring: a shared ring keeps the failure of what another thread only queued" {
+    if (options.io_uring_single_issuer or @import("builtin").single_threaded) return error.SkipZigTest;
+    const Loop = @import("../../loop.zig").Loop;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const engine = switch (loop.backend.engine) {
+        .io_uring => |*engine| engine,
+        .epoll => return error.SkipZigTest,
+    };
+
+    // No process is its own child, so the kernel answers -ECHILD.
+    var wait: ProcessWait = .init(linux.getpid());
+    if (!engine.supports(.process_wait, &wait)) return error.SkipZigTest;
+    loop.add(&wait.c);
+
+    const Poller = struct {
+        fn run(l: *Loop) void {
+            l.adoptThread();
+            l.poll(.zero) catch {};
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Poller.run, .{&loop});
+    thread.join();
+    try std.testing.expectEqual(.dead, wait.c.loadState().phase);
+    try std.testing.expectError(error.ProcessNotFound, wait.getResult());
+}
+
+test "io_uring: a waker poll the kernel ended is pending work until a poll arms it again" {
+    const Loop = @import("../../loop.zig").Loop;
+    const Timer = @import("../../completion.zig").Timer;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const engine = switch (loop.backend.engine) {
+        .io_uring => |*engine| engine,
+        .epoll => return error.SkipZigTest,
+    };
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+    try loop.poll(.zero);
+    try std.testing.expect(!loop.hasPendingWork());
+
+    // The kernel ends a multishot poll with a CQE that lacks F_MORE.
+    engine.drainWaker(.{ .user_data = specialUd(.waker, 0), .res = 0, .flags = 0 });
+    try std.testing.expect(loop.hasPendingWork());
+
+    try loop.poll(.zero);
+    try std.testing.expect(!loop.hasPendingWork());
+}
+
 const Self = @This();
 
 const log = @import("../../../common.zig").log;
+
+/// Per-completion state, for `Completion.internal`.
+pub const CompletionData = struct {
+    /// On a shared ring, the backend's `enter_seq` when the request was
+    /// queued, see `submitterLeft`.
+    enter_seq: if (options.io_uring_single_issuer) void else u64 =
+        if (options.io_uring_single_issuer) {} else 0,
+};
 
 ring: linux.IoUring,
 waker_eventfd: i32,
 waker_needs_rearm: bool,
 pending: Queue(Completion) = .{},
+/// On a shared ring, the number of the next `io_uring_enter` that submits
+/// requests. The kernel ties a request to the thread of the enter that
+/// submits it, which need not be the thread that wrote the SQE.
+enter_seq: u64 = 0,
+/// The thread of the latest such enter.
+enter_tid: std.Thread.Id = 0,
+/// The number of the earliest enter since which only `enter_tid` has entered.
+enter_run_start: u64 = 0,
 /// Currently-armed absolute deadline (ns, in the clock's epoch) for the
 /// boot/real wall-clock timeout SQEs, or null if disarmed. Indexed by
 /// `wallIndex` (0 = boot, 1 = real).
@@ -445,11 +563,18 @@ shared_state: *SharedState,
 /// when nothing can arrive.
 inflight: usize = 0,
 accept_hints: AcceptHints = .{},
+/// The provided buffer ring a multishot NetRecvMulti receives into, with
+/// the allocator of its memory. See initRecvBuffers.
+recv_buffers: ?linux.IoUring.BufferGroup = null,
+recv_buffers_gpa: std.mem.Allocator = undefined,
 
 pub fn init(self: *Self, _: std.mem.Allocator, queue_size: u16, shared_state: *SharedState) !void {
     var flags: u32 = 0;
-    flags |= linux.IORING_SETUP_SINGLE_ISSUER;
-    flags |= linux.IORING_SETUP_DEFER_TASKRUN;
+    if (options.io_uring_single_issuer) {
+        // DEFER_TASKRUN needs SINGLE_ISSUER.
+        flags |= linux.IORING_SETUP_SINGLE_ISSUER;
+        flags |= linux.IORING_SETUP_DEFER_TASKRUN;
+    }
     flags |= linux.IORING_SETUP_COOP_TASKRUN;
 
     const master_fd = shared_state.master_fd.load(.seq_cst);
@@ -514,6 +639,9 @@ pub fn supports(self: *const Self, comptime op: Op, _: *op.toType()) bool {
     if (comptime op == .process_wait) {
         return self.shared_state.waitid_support.load(.monotonic) == .yes;
     }
+    if (comptime op == .net_recv_multi) {
+        return self.recv_buffers != null;
+    }
     @compileError("unhandled runtime io_uring capability: " ++ @tagName(op));
 }
 
@@ -527,7 +655,37 @@ fn ringFromMasterFd(master_fd: i32, flags: u32, queue_size: u16) !linux.IoUring 
     return try linux.IoUring.init_params(queue_size, &params);
 }
 
+/// The group id of the provided buffer ring, unique in the ring.
+const recv_buffer_group: u16 = 1;
+
+/// Registers `count` buffers of `size` bytes as the ring a multishot
+/// NetRecvMulti receives into. error.Unsupported before Linux 6.0, which
+/// added the multishot receive.
+pub fn initRecvBuffers(self: *Self, gpa: std.mem.Allocator, count: u16, size: u32) !void {
+    if (!kernelAtLeast(6, 0)) return error.Unsupported;
+    self.recv_buffers = try linux.IoUring.BufferGroup.init(&self.ring, gpa, recv_buffer_group, size, count);
+    self.recv_buffers_gpa = gpa;
+}
+
+/// Whether initRecvBuffers set up the buffer ring.
+pub fn hasRecvBuffers(self: *const Self) bool {
+    return self.recv_buffers != null;
+}
+
+fn kernelAtLeast(major: u32, minor: u32) bool {
+    var uts: linux.utsname = undefined;
+    if (linux.errno(linux.uname(&uts)) != .SUCCESS) return false;
+    const release = std.mem.sliceTo(&uts.release, 0);
+    var parts = std.mem.splitScalar(u8, release, '.');
+    const have_major = std.fmt.parseInt(u32, parts.next() orelse return false, 10) catch return false;
+    const minor_text = parts.next() orelse return false;
+    const minor_end = std.mem.indexOfNone(u8, minor_text, "0123456789") orelse minor_text.len;
+    const have_minor = std.fmt.parseInt(u32, minor_text[0..minor_end], 10) catch return false;
+    return have_major > major or (have_major == major and have_minor >= minor);
+}
+
 pub fn deinit(self: *Self) void {
+    if (self.recv_buffers) |*group| group.deinit(self.recv_buffers_gpa);
     _ = linux.close(self.waker_eventfd);
     const master_fd = self.shared_state.master_fd.load(.seq_cst);
     if (self.ring.fd == master_fd) {
@@ -542,6 +700,18 @@ pub fn deinit(self: *Self) void {
             _ = self.shared_state.master_fd.swap(-1, .seq_cst);
         }
     }
+}
+
+/// See `Loop.hostHandle`. Null for a `DEFER_TASKRUN` ring, which holds
+/// completions until its issuer enters the kernel.
+pub fn hostHandle(self: *const Self) ?net.fd_t {
+    if (options.io_uring_single_issuer) return null;
+    return self.ring.fd;
+}
+
+/// See `Loop.adoptWakeThread`. Wakes go to a descriptor here.
+pub fn adoptWakeThread(self: *Self) void {
+    _ = self;
 }
 
 pub fn wake(self: *Self, state: *LoopState) void {
@@ -583,6 +753,14 @@ pub fn hasInflight(self: *const Self) bool {
     return self.inflight > 0;
 }
 
+/// Whether the next poll has something to submit. An unarmed waker counts,
+/// since no wake reaches the ring until a poll arms it again.
+pub fn hasPendingChanges(self: *const Self) bool {
+    if (self.waker_needs_rearm) return true;
+    // `IoUring.sq_ready` computes the same, but takes a mutable ring.
+    return self.ring.sq.sqe_tail -% @atomicLoad(u32, self.ring.sq.head, .acquire) > 0;
+}
+
 /// Submit a completion to the backend - infallible.
 /// On error, completes the operation immediately with error.Unexpected.
 /// `op` is `c.op`, passed at compile time so each op compiles to its own
@@ -592,14 +770,52 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
     // markCompletedFromBackend); EINTR resubmissions go through resubmit and
     // stay counted from their first submit.
     self.inflight += 1;
+    self.recordSubmitter(c);
     self.submitInner(state, op, c, true);
 }
 
 fn resubmit(self: *Self, state: *LoopState, c: *Completion) void {
     std.debug.assert(c.loadState().phase == .running);
+    self.recordSubmitter(c);
     switch (c.op) {
         inline else => |op| self.submitInner(state, op, c, false),
     }
+}
+
+fn recordSubmitter(self: *const Self, c: *Completion) void {
+    if (!options.io_uring_single_issuer) c.internal.enter_seq = self.enter_seq;
+}
+
+/// Counts an `io_uring_enter` that submits requests, even if the kernel
+/// takes none of them. A request left behind goes in with a later enter
+/// than its number says. At worst `submitterLeft` then has it submitted
+/// again.
+fn recordEnter(self: *Self) void {
+    if (options.io_uring_single_issuer) return;
+    const tid = std.Thread.getCurrentId();
+    if (tid != self.enter_tid) {
+        self.enter_tid = tid;
+        self.enter_run_start = self.enter_seq;
+    }
+    self.enter_seq += 1;
+}
+
+/// Whether `res` may be the kernel failing a request because the thread
+/// that submitted it exited: -ECANCELED for a request the exit canceled,
+/// and -EFAULT for one still to be issued from that thread's task work
+/// (io_should_terminate_tw, io_uring/io_uring.h). A waitid run without the
+/// thread finds none of its children, and fails with -ECHILD. A request
+/// this thread submitted keeps any of these, so a real result comes back
+/// from the second submission and stands. This thread submitted a request
+/// when no other thread has submitted any since that request was queued.
+fn submitterLeft(self: *const Self, c: *const Completion, res: i32) bool {
+    const code = res == -@as(i32, @backingInt(linux.E.CANCELED)) or
+        res == -@as(i32, @backingInt(linux.E.FAULT)) or
+        (res == -@as(i32, @backingInt(linux.E.CHILD)) and c.op == .process_wait);
+    return code and
+        !c.loadState().cancel_requested and
+        !(self.enter_tid == std.Thread.getCurrentId() and
+            c.internal.enter_seq >= self.enter_run_start);
 }
 
 /// `is_new` distinguishes the first submission (allocate op-owned resources)
@@ -684,6 +900,7 @@ fn submitInner(self: *Self, state: *LoopState, comptime op: Op, c: *Completion, 
             if (data.buffers.iovecs.len == 1) {
                 const iov = data.buffers.iovecs[0];
                 sqe.prep_recv(data.handle, iov.base[0..iov.len], recvFlagsToMsg(data.flags));
+                sqe.ioprio |= recvPollFirst(data.flags);
             } else {
                 data.internal.msg = .{
                     .name = null,
@@ -695,7 +912,17 @@ fn submitInner(self: *Self, state: *LoopState, comptime op: Op, c: *Completion, 
                     .flags = 0,
                 };
                 sqe.prep_recvmsg(data.handle, &data.internal.msg, recvFlagsToMsg(data.flags));
+                sqe.ioprio |= recvPollFirst(data.flags);
             }
+            sqe.user_data = @intFromPtr(c);
+        },
+        .net_recv_multi => {
+            const data = c.cast(NetRecvMulti);
+            const sqe = self.getSqeOrDefer(c) orelse return;
+            sqe.prep_rw(.RECV, data.handle, 0, 0, 0);
+            sqe.flags |= linux.IOSQE_BUFFER_SELECT;
+            sqe.buf_index = recv_buffer_group;
+            sqe.ioprio |= linux.IORING_RECV_MULTISHOT;
             sqe.user_data = @intFromPtr(c);
         },
         .net_send => {
@@ -762,6 +989,7 @@ fn submitInner(self: *Self, state: *LoopState, comptime op: Op, c: *Completion, 
             const sqe = self.getSqeOrDefer(c) orelse return;
             const cloexec_flag: u32 = if (data.control != null) linux.MSG.CMSG_CLOEXEC else 0;
             sqe.prep_recvmsg(data.handle, &data.internal.msg, recvFlagsToMsg(data.flags) | cloexec_flag);
+            sqe.ioprio |= recvPollFirst(data.flags);
             sqe.user_data = @intFromPtr(c);
         },
         .net_recvmmsg => {
@@ -1221,7 +1449,7 @@ fn netSendFileIssue(self: *Self, c: *Completion) void {
 /// Advance the sendfile chain on a CQE for its in-flight SQE. Issues the next
 /// step, or tears down and completes the op (via the storeResult arm) when the
 /// transfer is done, failed, or canceled.
-fn netSendFileAdvance(self: *Self, state: *LoopState, c: *Completion, res: i32) void {
+noinline fn netSendFileAdvance(self: *Self, state: *LoopState, c: *Completion, res: i32) void {
     const data = c.cast(NetSendFile);
 
     // Bytes a splice delivered to the socket count toward the result even
@@ -1366,6 +1594,7 @@ pub fn cancel(self: *Self, _: *LoopState, target: *Completion) void {
 /// caller needs a fallback for that case.
 fn getSqe(self: *Self) ?*linux.io_uring_sqe {
     if (self.ring.get_sqe()) |sqe| return sqe else |_| {}
+    self.recordEnter();
     while (true) {
         _ = self.ring.submit() catch |err| switch (err) {
             error.SignalInterrupt => continue,
@@ -1442,6 +1671,7 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     const effective_timeout: Duration = if (self.armWaker()) timeout else .zero;
 
     const to_submit = self.ring.flush_sq();
+    if (to_submit > 0) self.recordEnter();
     var ts: linux.kernel_timespec = undefined;
     var arg: linux_os.io_uring_getevents_arg = .{
         .ts = if (effective_timeout.value == Duration.max.value) 0 else blk: {
@@ -1526,10 +1756,22 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
             continue;
         }
 
+        // Submit it again.
+        if (!options.io_uring_single_issuer and self.submitterLeft(completion, cqe.res)) {
+            self.pending.push(completion);
+            continue;
+        }
+
         // Multi-step sendfile: a CQE advances the splice chain rather than
         // completing the op.
         if (completion.op == .net_send_file) {
             self.netSendFileAdvance(state, completion, cqe.res);
+            continue;
+        }
+
+        // A multishot receive: every CQE but the last hands over a chunk.
+        if (completion.op == .net_recv_multi) {
+            self.netRecvMultiCqe(state, completion, cqe);
             continue;
         }
 
@@ -1557,6 +1799,34 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     // A fired wall timer is reported as a timeout so the loop re-runs
     // checkTimers and fires the due boot/real timers.
     return wall_fired;
+}
+
+/// One CQE of a multishot NetRecvMulti. A chunk goes to `on_data` and its
+/// buffer back to the ring. The receive stays armed while the kernel sets
+/// IORING_CQE_F_MORE, and is armed again when the kernel ended it for want
+/// of buffers or room. The end of the stream, an error or a cancel finishes
+/// the completion.
+fn netRecvMultiCqe(self: *Self, state: *LoopState, c: *Completion, cqe: linux.io_uring_cqe) void {
+    const data = c.cast(NetRecvMulti);
+    const group = &self.recv_buffers.?;
+    if (cqe.res > 0) {
+        // A positive result always selected a buffer.
+        const bytes = group.get(cqe) catch unreachable;
+        data.on_data(data, bytes);
+        group.put(cqe) catch unreachable;
+        if (cqe.flags & linux.IORING_CQE_F_MORE != 0) return;
+    } else if (cqe.res == 0) {
+        c.setResult(.net_recv_multi, {});
+        return state.markCompletedFromBackend(c);
+    } else if (cqe.res != -@as(i32, @backingInt(linux.E.NOBUFS))) {
+        c.setError(net.errnoToRecvError(@fromBackingInt(@intCast(-cqe.res))));
+        return state.markCompletedFromBackend(c);
+    }
+    if (c.loadState().cancel_requested) {
+        c.setError(error.Canceled);
+        return state.markCompletedFromBackend(c);
+    }
+    self.resubmit(state, c);
 }
 
 fn drainPending(self: *Self, state: *LoopState) void {
@@ -1628,6 +1898,14 @@ noinline fn storeResultSlow(self: *Self, c: *Completion, res: i32) void {
         .net_recv, .net_send, .net_accept, .file_read, .file_write => unreachable, // storeResult
         .group, .timer, .async, .work => unreachable,
         .net_open => unreachable,
+        // Reached from drainPending's cancel path. CQEs go to netRecvMultiCqe.
+        .net_recv_multi => {
+            if (res < 0) {
+                c.setError(net.errnoToRecvError(@fromBackingInt(@intCast(-res))));
+            } else {
+                c.setResult(.net_recv_multi, {});
+            }
+        },
         // Reached from drainPending's cancel path; CQEs take the reap loop's
         // own call to these.
         .net_recvmmsg => storeRecvMmsgResult(c, res, 0),
@@ -1999,7 +2277,7 @@ fn statxTimeToNanos(ts: linux.statx_timestamp) i96 {
     return @as(i96, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
-fn storeRecvMmsgResult(c: *Completion, res: i32, _: u32) void {
+noinline fn storeRecvMmsgResult(c: *Completion, res: i32, _: u32) void {
     const data = c.cast(NetRecvMmsg);
     if (res < 0) {
         c.setError(net.errnoToRecvError(@fromBackingInt(@intCast(-res))));
@@ -2036,7 +2314,7 @@ fn storeRecvMmsgResult(c: *Completion, res: i32, _: u32) void {
 /// sent, so it is dropped the way sendmmsg drops one: the short count makes the
 /// caller re-submit the rest, and that reports it. A canceled op sends nothing
 /// more.
-fn storeSendMmsgResult(c: *Completion, res: i32) void {
+noinline fn storeSendMmsgResult(c: *Completion, res: i32) void {
     const data = c.cast(NetSendMmsg);
     if (res < 0) {
         c.setError(net.errnoToSendError(@fromBackingInt(@intCast(-res))));
@@ -2063,6 +2341,11 @@ fn recvFlagsToMsg(flags: net.RecvFlags) u32 {
     // attempt is posted as the CQE instead of arming poll.
     if (flags.dontwait) msg_flags |= linux.MSG.DONTWAIT;
     return msg_flags;
+}
+
+/// The SQE `ioprio` bits for `flags.poll_first`.
+fn recvPollFirst(flags: net.RecvFlags) u16 {
+    return if (flags.poll_first) linux.IORING_RECVSEND_POLL_FIRST else 0;
 }
 
 fn sendFlagsToMsg(flags: net.SendFlags) u32 {
