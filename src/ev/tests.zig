@@ -31,8 +31,10 @@ test {
     _ = @import("test/timer.zig");
     _ = @import("test/wake.zig");
     _ = @import("test/cancel.zig");
+    _ = @import("test/poll_first.zig");
     _ = @import("test/reuse.zig");
     _ = @import("test/group.zig");
+    _ = @import("test/recv_multi.zig");
     _ = @import("test/blocking_sockets.zig");
     _ = @import("test/process_wait.zig");
     _ = @import("test/async_stress.zig");
@@ -79,6 +81,32 @@ test "Loop: timer basic" {
     try std.testing.expect(elapsed.toMilliseconds() >= timeout_ms - 5);
     try std.testing.expect(elapsed.toMilliseconds() <= timeout_ms + 100);
     std.log.info("timer: expected={}ms, actual={f}", .{ timeout_ms, elapsed });
+}
+
+test "Loop.adoptThread: another thread adds a completion after it adopts the loop" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const Other = struct {
+        fn run(l: *Loop, timer: *Timer) void {
+            l.adoptThread();
+            defer l.releaseThread();
+            // `add` asserts that its thread owns the loop.
+            l.add(&timer.c);
+        }
+    };
+    var timer: Timer = .init(.{ .duration = .fromMilliseconds(10) });
+    {
+        loop.releaseThread();
+        defer loop.adoptThread();
+        const thread = try std.Thread.spawn(.{}, Other.run, .{ &loop, &timer });
+        thread.join();
+    }
+
+    try loop.run();
+    try std.testing.expectEqual(.dead, timer.c.loadState().phase);
 }
 
 test "Loop: close" {

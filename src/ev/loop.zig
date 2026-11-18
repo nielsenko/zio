@@ -16,6 +16,8 @@ const Heap = @import("heap.zig").Heap;
 const Work = @import("completion.zig").Work;
 const DelegatedWork = @import("completion.zig").DelegatedWork;
 const FileRead = @import("completion.zig").FileRead;
+const NetRecv = @import("completion.zig").NetRecv;
+const NetRecvMulti = @import("completion.zig").NetRecvMulti;
 const NetSend = @import("completion.zig").NetSend;
 const NetSendFile = @import("completion.zig").NetSendFile;
 const ReadBuf = @import("buf.zig").ReadBuf;
@@ -25,6 +27,7 @@ const ThreadPool = @import("thread_pool.zig").ThreadPool;
 const time = @import("../os/time.zig");
 const net = @import("../os/net.zig");
 const common = @import("backends/common.zig");
+const sockreg = @import("sockreg.zig");
 
 const log = @import("../common.zig").log;
 
@@ -138,6 +141,10 @@ pub const LoopGroup = struct {
     shared: Backend.SharedState = .{},
     /// Loops initialized with this group and not yet deinitialized.
     loops: std.atomic.Value(u32) = .init(0),
+    /// Allocates what the group's loops share, such as the socket table of
+    /// the kqueue and epoll backends. The loop that joins first may leave
+    /// before the others, so the group owns it, not a loop.
+    allocator: std.mem.Allocator = std.heap.page_allocator,
 };
 
 fn timerDeadlineLess(_: void, a: *Timer, b: *Timer) bool {
@@ -232,6 +239,17 @@ pub const LoopState = struct {
     /// drained from `work_completions`. Owner thread only.
     pool_inflight: usize = 0,
 
+    /// Receives with `RecvFlags.poll_first` try the socket first: most of
+    /// the last window's tries found bytes already. Otherwise they park
+    /// first. See `sockreg.submitIo`.
+    poll_first_try: bool = false,
+    /// Tries of poll_first receives in the current window, and the ones that
+    /// found bytes.
+    poll_first_tries: u16 = 0,
+    poll_first_hits: u16 = 0,
+    /// poll_first receives that parked first since the last try.
+    poll_first_parked: u16 = 0,
+
     /// Wake requests (`wake_loop`, `wake_async`, `wake_cancel`) plus the
     /// `sleeping` bit the loop sets before a blocking backend poll. Cleared
     /// as a whole after every poll. See `requestWake`.
@@ -258,6 +276,8 @@ pub const LoopState = struct {
     /// on this loop's thread (added in `cancelLocal`, swept in `tick`, removed as
     /// the completion is finalized in the `work_completions` drain).
     cancel_resend: ?*Work = null,
+    /// `cancel_resend != null`, for `Loop.nextTimerDeadline` on other threads.
+    resend_pending: std.atomic.Value(bool) = .init(false),
     // TODO: Linked timers optimization
     // Instead of mutex-protected cross-thread timer cancellation, link timers to their
     // associated operations. When an operation completes, its linked timer is cleared
@@ -287,8 +307,9 @@ pub const LoopState = struct {
     pub const wake_loop: u32 = 1;
     pub const wake_async: u32 = 2;
     pub const wake_cancel: u32 = 4;
-    /// Set by the loop just before a blocking backend poll. The top bit,
-    /// apart from the request bits below it.
+    /// Set by the loop just before a blocking backend poll, and by
+    /// `Loop.prepareHostWait`. The top bit, apart from the request bits
+    /// below it.
     pub const sleeping: u32 = 1 << 31;
     const wake_mask: u32 = wake_loop | wake_async | wake_cancel;
 
@@ -457,6 +478,7 @@ pub const LoopState = struct {
         work.resend_key = key;
         work.resend_next = self.cancel_resend;
         self.cancel_resend = work;
+        self.resend_pending.store(true, .release);
     }
 
     /// Remove the work owning `completion` from the resend list, if it is on it.
@@ -471,6 +493,7 @@ pub const LoopState = struct {
                 slot.* = node.resend_next;
                 node.resend_next = null;
                 node.resend_key = null;
+                self.resend_pending.store(self.cancel_resend != null, .release);
                 return;
             }
             slot = &node.resend_next;
@@ -495,6 +518,8 @@ pub const LoopState = struct {
     /// Re-send `SIGURG` to every still-blocked canceling worker, dropping any
     /// that have acknowledged. Called once per `tick`. Loop-thread only.
     fn sweepResend(self: *LoopState) void {
+        if (self.cancel_resend == null) return;
+        defer self.resend_pending.store(self.cancel_resend != null, .release);
         var slot = &self.cancel_resend;
         while (slot.*) |node| {
             if (node.cancel_token.?.signal()) {
@@ -555,6 +580,16 @@ pub const Loop = struct {
         loop_group: ?*LoopGroup = null,
         queue_size: u16 = default_queue_size,
         do_not_call_callbacks: bool = false,
+        /// Buffers for NetRecvMulti on a backend that receives into buffers
+        /// of its own, io_uring: `count` of `size` bytes, `count` a power of
+        /// two. With none, NetRecvMulti receives one receive at a time there
+        /// too.
+        recv_buffers: RecvBuffers = .{},
+
+        pub const RecvBuffers = struct {
+            count: u16 = 0,
+            size: u32 = 4096,
+        };
     };
 
     pub fn init(self: *Loop, options: Options) !void {
@@ -570,6 +605,7 @@ pub const Loop = struct {
         if (options.loop_group) |group| {
             self.loop_group = group;
         } else {
+            self.internal_loop_group.allocator = options.allocator;
             self.loop_group = &self.internal_loop_group;
         }
 
@@ -587,12 +623,22 @@ pub const Loop = struct {
         }
         errdefer _ = self.loop_group.loops.fetchSub(1, .monotonic);
 
+        if (has_sock_table) Backend.sockTable(&self.loop_group.shared).acquire(self.loop_group.allocator);
+        errdefer if (has_sock_table) Backend.sockTable(&self.loop_group.shared).release();
+
         try self.backend.init(
             options.allocator,
             options.queue_size,
             &self.loop_group.shared,
         );
         errdefer self.backend.deinit();
+        if (comptime @hasDecl(Backend, "initRecvBuffers")) {
+            // A kernel without provided buffer rings leaves NetRecvMulti to
+            // the fallback.
+            if (options.recv_buffers.count != 0) {
+                self.backend.initRecvBuffers(options.allocator, options.recv_buffers.count, options.recv_buffers.size) catch {};
+            }
+        }
 
         self.state.initialized = true;
 
@@ -612,13 +658,40 @@ pub const Loop = struct {
         while (c) |completion| : (c = completion.next) {
             disarmAsync(completion.cast(Async));
         }
+        if (has_sock_table) sockreg.leave(Backend.sockTable(&self.loop_group.shared), self, Backend.registerSocketOn);
         self.backend.deinit();
+        if (has_sock_table) Backend.sockTable(&self.loop_group.shared).release();
         _ = self.loop_group.loops.fetchSub(1, .monotonic);
     }
+
+    /// Whether the next poll has work that needs no wait.
+    pub fn hasPendingWork(self: *const Loop) bool {
+        return !self.state.completions.empty() or
+            !self.state.work_completions.empty() or
+            self.cancel_queue.load(.acquire) != null or
+            self.backend.hasPendingChanges();
+    }
+
+    /// Whether the backend keeps a socket table that the loops of a group
+    /// share, see sockreg.zig. A loop acquires it with the group's
+    /// allocator.
+    const has_sock_table = @hasDecl(Backend, "sockTable");
 
     /// Debug-only: assert we're on the thread that owns this loop.
     inline fn assertOwnThread(self: *const Loop) void {
         if (in_debug_mode) std.debug.assert(current_loop == self);
+    }
+
+    /// Makes the calling thread the loop's owner for the debug-only
+    /// ownership checks.
+    pub fn adoptThread(self: *Loop) void {
+        if (in_debug_mode) current_loop = self;
+    }
+
+    /// Ends the calling thread's ownership. Asserts it is the owner.
+    pub fn releaseThread(self: *Loop) void {
+        self.assertOwnThread();
+        if (in_debug_mode) current_loop = null;
     }
 
     pub fn stop(self: *Loop) void {
@@ -663,10 +736,88 @@ pub const Loop = struct {
         return self.state.now[0];
     }
 
+    /// Refreshes the snapshot that `now` returns. `poll` does it around
+    /// its own wait.
+    pub fn updateNow(self: *Loop) void {
+        self.assertOwnThread();
+        self.state.updateNow();
+    }
+
     /// Wake up the loop from another thread (thread-safe). Costs a syscall
     /// only when the loop is sleeping in its poll and nobody has woken it yet.
     pub fn wake(self: *Loop) void {
         if (self.state.requestWake(LoopState.wake_loop)) self.backend.wake(&self.state);
+    }
+
+    /// A descriptor that is readable when the loop has events, for a host
+    /// to wait on between ticks. Null on a backend that has none. The host
+    /// must not read from it.
+    ///
+    /// On IOCP it is the completion port. The host posts each entry it
+    /// dequeues back with `PostQueuedCompletionStatus`, and waits
+    /// alertably, since a `wake` arrives as an APC.
+    pub fn hostHandle(self: *const Loop) ?net.fd_t {
+        return self.backend.hostHandle();
+    }
+
+    /// Sends cross-thread wakes to the calling thread. Only IOCP wakes a
+    /// thread, and this does nothing elsewhere. Another thread may be in a
+    /// poll, and the wakes stay with the caller when that poll ends.
+    /// Assumes no other thread calls it at the same time.
+    pub fn adoptWakeThread(self: *Loop) void {
+        self.backend.adoptWakeThread();
+    }
+
+    /// The wake target `borrowWakeThread` replaced. Only IOCP has one.
+    const WakeLoan = if (@hasDecl(Backend, "WakeLoan")) Backend.WakeLoan else void;
+    const no_wake_loan: WakeLoan = if (WakeLoan == void) {} else null;
+
+    /// `adoptWakeThread` until `returnWakeThread`.
+    fn borrowWakeThread(self: *Loop) WakeLoan {
+        if (WakeLoan == void) return {};
+        return self.backend.borrowWakeThread();
+    }
+
+    /// Gives the wakes back, unless another thread adopted them meanwhile.
+    fn returnWakeThread(self: *Loop, loan: WakeLoan) void {
+        if (WakeLoan == void) return;
+        self.backend.returnWakeThread(loan);
+    }
+
+    /// Announces a wait on `hostHandle`. Until the next poll, a `wake`
+    /// makes the handle readable. Returns false when a wake came in since
+    /// the last poll, or when the backend has changes that only a poll
+    /// hands to the kernel, and the host ticks instead of waiting. Assumes
+    /// no poll runs at the same time.
+    pub fn prepareHostWait(self: *Loop) bool {
+        const woken = self.state.wake_requested.fetchOr(LoopState.sleeping, .acq_rel) & LoopState.wake_mask != 0;
+        return !woken and !self.backend.hasPendingChanges();
+    }
+
+    /// How long a host may wait before it ticks again, or null when
+    /// nothing is pending. Capped like the loop's own wait, by
+    /// `wall_clock_cap` and, while a canceled thread-pool operation is
+    /// still blocked, by `resend_interval`. Thread-safe.
+    pub fn nextTimerDeadline(self: *Loop) ?Duration {
+        var next: ?Duration = if (self.state.resend_pending.load(.acquire)) resend_interval else null;
+        for (0..wall_clock_count) |idx| {
+            // As in `checkTimers`, an empty heap needs no lock and no clock.
+            if (self.state.timers[idx].isEmpty()) continue;
+            self.state.lockTimers();
+            defer self.state.unlockTimers();
+            const timer = self.state.timers[idx].peek() orelse continue;
+            const clock = indexClock(idx);
+            const current = time.now(clock);
+            var remaining = if (timer.deadline.value > current.value)
+                current.durationTo(timer.deadline)
+            else
+                Duration.zero;
+            if (clock != .awake and remaining.value > self.wall_clock_cap.value) {
+                remaining = self.wall_clock_cap;
+            }
+            if (next == null or remaining.value < next.?.value) next = remaining;
+        }
+        return next;
     }
 
     /// Wake up the loop to process async handles (thread-safe)
@@ -860,6 +1011,18 @@ pub const Loop = struct {
                     },
                 }
             },
+            .net_recv_multi => {
+                const op = completion.cast(NetRecvMulti);
+                switch (comptime Backend.capability(.net_recv_multi)) {
+                    .yes => self.backend.cancel(&self.state, completion),
+                    .no => self.netRecvMultiCancel(op),
+                    .maybe => switch (op.route) {
+                        .none => unreachable,
+                        .backend => self.backend.cancel(&self.state, completion),
+                        .fallback => self.netRecvMultiCancel(op),
+                    },
+                }
+            },
 
             inline else => |op| {
                 const op_data = completion.cast(op.toType());
@@ -1010,6 +1173,23 @@ pub const Loop = struct {
                         } else {
                             op.route = .fallback;
                             netSendFileStart(self, op);
+                        }
+                    },
+                }
+                return;
+            },
+            .net_recv_multi => {
+                const op = completion.cast(NetRecvMulti);
+                switch (comptime Backend.capability(.net_recv_multi)) {
+                    .yes => self.backend.submit(&self.state, .net_recv_multi, completion),
+                    .no => self.netRecvMultiNext(op),
+                    .maybe => {
+                        if (self.backend.supports(.net_recv_multi, op)) {
+                            op.route = .backend;
+                            self.backend.submit(&self.state, .net_recv_multi, completion);
+                        } else {
+                            op.route = .fallback;
+                            self.netRecvMultiNext(op);
                         }
                     },
                 }
@@ -1375,6 +1555,54 @@ pub const Loop = struct {
     // Order is preserved by `next_read`/`next_send`, which both alternate 0,1,0,1
     // from the same start, so buffers are sent in the order they were read.
 
+    /// Whether a NetRecvMulti here is one multishot receive into the loop's
+    /// buffers, rather than one receive at a time into its own.
+    pub fn hasRecvBuffers(self: *const Loop) bool {
+        if (comptime !@hasDecl(Backend, "hasRecvBuffers")) return false;
+        return self.backend.hasRecvBuffers();
+    }
+
+    /// The NetRecvMulti fallback: one NetRecv into `op.buffer` after another,
+    /// until the end of the stream, an error or a cancel.
+    fn netRecvMultiNext(self: *Loop, op: *NetRecvMulti) void {
+        const f = &op.fallback;
+        f.recv = NetRecv.init(op.handle, ReadBuf.fromSlice(op.buffer, &f.iov), .{});
+        f.recv.c.userdata = op;
+        f.recv.c.callback = netRecvMultiOnRecv;
+        // In a loop group the cancel can run on another thread. It sets
+        // `cancel_requested` and then loads `busy`. This stores `busy` and
+        // then loads `cancel_requested`. seq_cst keeps each load behind the
+        // write before it, so at least one side sees the other.
+        f.busy.store(true, .seq_cst);
+        // The cancel comes before the add, which then finishes the receive
+        // as canceled. After the add another loop can finish `op`.
+        if (op.c.state.load(.seq_cst).cancel_requested) self.cancel(&f.recv.c);
+        self.addInternal(&f.recv.c);
+    }
+
+    fn netRecvMultiCancel(self: *Loop, op: *NetRecvMulti) void {
+        // seq_cst pairs with the stores of `busy`, see netRecvMultiNext.
+        if (op.fallback.busy.load(.seq_cst)) self.cancel(&op.fallback.recv.c);
+    }
+
+    fn netRecvMultiOnRecv(loop: *Loop, child: *Completion) void {
+        const op: *NetRecvMulti = @ptrCast(@alignCast(child.userdata.?));
+        // seq_cst, like the load after `on_data`. If a cancel still loads
+        // `busy` as set, that load sees its request, and netRecvMultiNext
+        // does not reuse `recv` while the cancel works on it.
+        op.fallback.busy.store(false, .seq_cst);
+        const n = child.cast(NetRecv).getResult() catch |err| return loop.netRecvMultiFinish(op, err);
+        if (n == 0) return loop.netRecvMultiFinish(op, null);
+        op.on_data(op, op.buffer[0..n]);
+        if (op.c.state.load(.seq_cst).cancel_requested) return loop.netRecvMultiFinish(op, error.Canceled);
+        loop.netRecvMultiNext(op);
+    }
+
+    fn netRecvMultiFinish(self: *Loop, op: *NetRecvMulti, err: ?anyerror) void {
+        if (err) |e| op.c.setError(e) else op.c.setResult(.net_recv_multi, {});
+        self.state.markCompleted(&op.c);
+    }
+
     fn netSendFileStart(self: *Loop, op: *NetSendFile) void {
         if (op.bufs[0].len == 0 and op.bufs[1].len == 0) {
             op.c.setError(error.Unimplemented);
@@ -1520,9 +1748,16 @@ pub const Loop = struct {
     /// can all shorten the wait; they never lengthen it.
     pub fn poll(self: *Loop, wait_cap: Duration) !void {
         std.debug.assert(self.state.initialized);
-        if (self.done()) return;
+        // A host that announced a wait on `hostHandle` wakes for what sits in
+        // the backend: a wake, or the readiness of a socket no operation
+        // waits on. A done loop has nothing to wait for, but it still polls
+        // the backend once to take those. Left there, they keep the handle
+        // readable, and each wait of the host ends at once.
+        const host_waited = self.state.wake_requested.load(.acquire) & LoopState.sleeping != 0;
+        const idle = self.done();
+        if (idle and (self.state.stopped or !host_waited)) return;
 
-        const wait = wait_cap.value != 0;
+        const wait = wait_cap.value != 0 and !idle;
 
         self.state.updateNow();
         const timer_result = self.checkTimers();
@@ -1554,7 +1789,15 @@ pub const Loop = struct {
 
         // Skip the backend poll when not waiting and there's nothing to retrieve.
         // This avoids syscall overhead for pure CPU-bound workloads.
-        const should_poll = wait or self.backend.hasInflight();
+        // A host that waits on `hostHandle` needs queued registrations in
+        // the kernel first. After an announced wait a wake may sit in the
+        // backend, and polling takes it, so the handle goes quiet.
+        const should_poll = wait or self.backend.hasInflight() or self.backend.hasPendingChanges() or host_waited;
+        // IOCP wakes a thread, and the host may have pointed the wakes at
+        // another one. Take them before announcing the sleep. A wake after
+        // the poll leaves a request that `prepareHostWait` sees.
+        const wake_loan = if (should_poll and timeout.value != 0) self.borrowWakeThread() else no_wake_loan;
+        defer self.returnWakeThread(wake_loan);
         if (should_poll and timeout.value != 0) {
             // Announce the sleep, so wakers know a syscall is needed from
             // here on. A request that got in first means there is no sleep.
@@ -1595,4 +1838,210 @@ pub const Loop = struct {
 
 test {
     _ = @import("tests.zig");
+}
+
+test "Loop.poll: a loop with nothing to do takes a wake a host waited for, and the host handle goes quiet" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // The IOCP handle is a completion port, which has no readiness.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fd = loop.hostHandle() orelse return error.SkipZigTest;
+    try std.testing.expect(loop.done());
+    // A new io_uring loop arms its waker in the first poll.
+    if (!loop.prepareHostWait()) {
+        try loop.poll(.zero);
+        try std.testing.expect(loop.prepareHostWait());
+    }
+    loop.wake();
+    try std.testing.expect(try hostHandleReadable(fd, 0));
+
+    try loop.poll(.zero);
+
+    try std.testing.expect(loop.prepareHostWait());
+    try std.testing.expect(!try hostHandleReadable(fd, 0));
+}
+
+test "Loop.nextTimerDeadline: a canceled worker still blocked bounds the host's wait" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    try std.testing.expectEqual(null, loop.nextTimerDeadline());
+
+    const Noop = struct {
+        fn run(_: *Work) void {}
+    };
+    var work: Work = .init(Noop.run, null);
+    loop.state.addResend(&work, &work.c);
+    try std.testing.expect(loop.nextTimerDeadline().?.value <= resend_interval.value);
+
+    loop.state.removeResendByCompletion(&work.c);
+    try std.testing.expectEqual(null, loop.nextTimerDeadline());
+}
+
+test "Loop.nextTimerDeadline: a far real-clock timer bounds the host's wait by the wall clock cap" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var timer: Timer = .initClock(.none, .real);
+    loop.setTimer(&timer, .{ .duration = .fromSeconds(600) });
+    defer _ = loop.clearTimer(&timer);
+    try std.testing.expect(loop.nextTimerDeadline().?.value <= loop.wall_clock_cap.value);
+}
+
+test "Loop.prepareHostWait: a wake from another thread makes the host handle readable" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // The IOCP handle is a completion port, which has no readiness.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fd = loop.hostHandle() orelse return error.SkipZigTest;
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+    try loop.poll(.zero);
+
+    try std.testing.expect(loop.prepareHostWait());
+    const thread = try std.Thread.spawn(.{}, Loop.wake, .{&loop});
+    defer thread.join();
+    const start = Timestamp.now(.monotonic);
+    try std.testing.expect(try hostHandleReadable(fd, 2000));
+    // poll checks the handle once more as its timeout ends, so a handle that
+    // turned readable without waking the poll passes the check above. Only
+    // the time it took tells a wake from a timeout.
+    try std.testing.expect(start.untilNow(.monotonic).toMilliseconds() < 1000);
+}
+
+test "Loop.prepareHostWait: a wake before the host announces its wait means poll again" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+    try loop.poll(.zero);
+
+    loop.wake();
+
+    try std.testing.expect(!loop.prepareHostWait());
+    try loop.poll(.zero);
+    try std.testing.expect(loop.prepareHostWait());
+}
+
+test "Loop.poll: the poll after a wake leaves the host handle quiet" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // The IOCP handle is a completion port, which has no readiness.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fd = loop.hostHandle() orelse return error.SkipZigTest;
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+    try loop.poll(.zero);
+    try std.testing.expect(loop.prepareHostWait());
+    loop.wake();
+    try std.testing.expect(try hostHandleReadable(fd, 0));
+
+    try loop.poll(.zero);
+
+    try std.testing.expect(loop.prepareHostWait());
+    try std.testing.expect(!try hostHandleReadable(fd, 0));
+}
+
+/// Whether `fd` is readable within `timeout_ms`.
+fn hostHandleReadable(fd: net.fd_t, timeout_ms: i32) !bool {
+    var fds = [_]net.pollfd{.{ .fd = fd, .events = net.POLL.IN, .revents = 0 }};
+    return try net.poll(&fds, timeout_ms) == 1;
+}
+
+test "Loop.adoptWakeThread: a wake ends the wait of the thread that adopted the wakes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const Host = struct {
+        /// Waits on the port as a host does, alertably.
+        fn wait(host_loop: *Loop, waiting: *os.ResetEvent, elapsed_ms: *u64) void {
+            host_loop.adoptWakeThread();
+            _ = host_loop.prepareHostWait();
+            waiting.set();
+            var entries: [1]os.windows.OVERLAPPED_ENTRY = undefined;
+            var removed: u32 = 0;
+            const start = Timestamp.now(.monotonic);
+            _ = os.windows.GetQueuedCompletionStatusEx(host_loop.hostHandle().?, &entries, 1, &removed, 2000, os.windows.TRUE);
+            elapsed_ms.* = start.untilNow(.monotonic).toMilliseconds();
+        }
+    };
+    var waiting: os.ResetEvent = .init();
+    var elapsed_ms: u64 = 0;
+    const host = try std.Thread.spawn(.{}, Host.wait, .{ &loop, &waiting, &elapsed_ms });
+    waiting.wait();
+    loop.wake();
+    host.join();
+    // The host thread is gone, so the wakes come back here.
+    loop.adoptWakeThread();
+    try std.testing.expect(elapsed_ms < 1000);
+}
+
+test "Loop.poll: gives the wakes back to the thread a host gave them to" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+
+    const Host = struct {
+        /// Takes the wakes, as a host's waiting thread does, and stays
+        /// alive until the test is done with its id.
+        fn wait(host_loop: *Loop, adopted: *os.ResetEvent, done: *os.ResetEvent) void {
+            host_loop.adoptWakeThread();
+            adopted.set();
+            done.wait();
+        }
+    };
+    var adopted: os.ResetEvent = .init();
+    var done: os.ResetEvent = .init();
+    const host = try std.Thread.spawn(.{}, Host.wait, .{ &loop, &adopted, &done });
+    defer host.join();
+    defer done.set();
+    adopted.wait();
+    const host_thread = loop.backend.wake_thread_id;
+
+    try loop.poll(.fromMilliseconds(10));
+
+    try std.testing.expectEqual(host_thread, loop.backend.wake_thread_id);
+}
+
+test "LoopGroup: loops join and leave a group from two threads at once" {
+    if (builtin.single_threaded or single_owner) return error.SkipZigTest;
+
+    const Churn = struct {
+        fn run(group: *LoopGroup, failures: *std.atomic.Value(u32)) void {
+            for (0..500) |_| {
+                var loop: Loop = undefined;
+                loop.init(.{ .loop_group = group }) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                loop.deinit();
+            }
+        }
+    };
+    var group: LoopGroup = .{};
+    var failures = std.atomic.Value(u32).init(0);
+    const a = try std.Thread.spawn(.{}, Churn.run, .{ &group, &failures });
+    const b = try std.Thread.spawn(.{}, Churn.run, .{ &group, &failures });
+    a.join();
+    b.join();
+    try std.testing.expectEqual(0, failures.load(.monotonic));
 }
