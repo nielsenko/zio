@@ -61,6 +61,10 @@ pub const Options = struct {
     resolve_beneath_mode: ResolveBeneathMode = buildEnum(ResolveBeneathMode, build_options.resolve_beneath_mode),
     /// Avoid unsafe performance tricks (bool smuggling, etc.).
     no_hacks: bool = build_options.no_hacks,
+    /// Create io_uring rings with `IORING_SETUP_SINGLE_ISSUER` and
+    /// `IORING_SETUP_DEFER_TASKRUN`. Off, a ring has a `Loop.hostHandle`
+    /// and any thread may enter it, one at a time.
+    io_uring_single_issuer: bool = build_options.io_uring_single_issuer,
     /// Count scheduler events (parks, steals, wake batches) in per-executor
     /// counters readable via `Runtime.schedulerMetrics`.
     scheduler_metrics: bool = build_options.scheduler_metrics,
@@ -69,6 +73,13 @@ pub const Options = struct {
     /// it, the signature of a swallowed cancellation. The report prints the
     /// stack trace of the delivery and of the park, once per task.
     debug_cancel: bool = build_options.debug_cancel,
+    /// Fill each task stack with a pattern when a task gets it, and find the
+    /// lowest word the task overwrote when the stack comes back, so that
+    /// `StackPool.highWater` reports the deepest stack use. Every hand-out
+    /// then writes the whole committed region, which makes it resident, so
+    /// this is for measuring `RuntimeOptions.stack_pool.committed_size`, not
+    /// for production.
+    stack_high_water: bool = build_options.stack_high_water,
 };
 
 /// The resolved configuration. A `-fsingle-threaded` build has only one

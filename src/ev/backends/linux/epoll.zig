@@ -45,6 +45,7 @@ pub const supports_recv_dontwait = true;
 
 pub fn capability(comptime op: Op) Support {
     return switch (op) {
+        .net_recv_multi => .no,
         .file_read_streaming, .file_write_streaming => .maybe,
         .net_send_file,
         .file_open,
@@ -162,6 +163,17 @@ fn eventIsSocket(event: *const linux.epoll_event) bool {
     return (event.data.u64 & sock_tag) != 0;
 }
 
+/// The data of a registration that the host made on the loop's epoll for a
+/// thread of its own, such as one that waits with `takeEvents`. A poll
+/// passes over its events.
+pub const host_tag: u64 = 1 << 33;
+
+/// Waits on `epoll_fd` from a thread other than the loop's, for events that
+/// it then hands to the loop's thread as `prefetched`. -1 waits for good.
+pub fn takeEvents(epoll_fd: i32, into: []linux.epoll_event, timeout_ms: i32) usize {
+    return linux.epoll_wait(epoll_fd, into.ptr, @intCast(into.len), timeout_ms);
+}
+
 pub const ProcessWaitData = struct {
     pidfd: posix.fd_t = -1,
 };
@@ -204,6 +216,10 @@ waker_eventfd: i32 = -1,
 wall_timerfd: [2]i32 = .{ -1, -1 },
 wall_armed: [2]?u64 = .{ null, null },
 events: []std.os.linux.epoll_event,
+/// Events that another thread took from `epoll_fd` with `takeEvents`, which
+/// the next poll handles before its own. With no wait asked for, that poll
+/// makes no system call.
+prefetched: []const std.os.linux.epoll_event = &.{},
 queue_size: u16,
 pending_changes: usize = 0,
 /// Whether epoll_pwait2 (nanosecond timeout, Linux 5.11+) is available. Set to
@@ -212,8 +228,6 @@ pending_changes: usize = 0,
 epoll_pwait2_supported: bool = true,
 
 pub fn init(self: *Self, allocator: std.mem.Allocator, queue_size: u16, shared_state: *SharedState) !void {
-    shared_state.sock_table.acquire(allocator);
-    errdefer shared_state.sock_table.release();
     const rc = std.os.linux.epoll_create1(std.os.linux.EPOLL.CLOEXEC);
     const epoll_fd: i32 = switch (posix.errno(rc)) {
         .SUCCESS => @intCast(rc),
@@ -289,7 +303,16 @@ pub fn deinit(self: *Self) void {
     if (self.epoll_fd != -1) {
         _ = std.os.linux.close(self.epoll_fd);
     }
-    self.shared.sock_table.release();
+}
+
+/// See `Loop.hostHandle`.
+pub fn hostHandle(self: *const Self) ?net.fd_t {
+    return self.epoll_fd;
+}
+
+/// See `Loop.adoptWakeThread`. Wakes go to a descriptor here.
+pub fn adoptWakeThread(self: *Self) void {
+    _ = self;
 }
 
 pub fn wake(self: *Self, state: *LoopState) void {
@@ -533,7 +556,9 @@ const epoll_bit_out: u32 = linux.EPOLL.OUT;
 
 fn dirBit(dir: sockreg.Dir) u32 {
     return switch (dir) {
-        .read => epoll_bit_in,
+        // IN is set for bytes and for the end of the stream alike. RDHUP
+        // tells them apart, see `readEnded`.
+        .read => epoll_bit_in | linux.EPOLL.RDHUP,
         .write => epoll_bit_out,
     };
 }
@@ -569,6 +594,12 @@ pub fn probeEvent(fd: NetHandle, dir: sockreg.Dir) linux.epoll_event {
     return .{ .data = .{ .u64 = sockData(fd) }, .events = 0 };
 }
 
+/// Whether `event` says the stream ended or failed, so a read no longer
+/// waits. Called by sockreg.service.
+pub fn readEnded(event: *const linux.epoll_event) bool {
+    return event.events & (linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0;
+}
+
 /// Drop one inflight op. Called via LoopState.markCompletedFromBackend from
 /// whichever loop finishes the op; the storage is group-shared, so any
 /// instance's decrement balances any instance's increment.
@@ -580,6 +611,37 @@ pub fn decrInflight(self: *Self) void {
 /// wait syscall in no-wait ticks when nothing can arrive.
 pub fn hasInflight(self: *const Self) bool {
     return self.shared.inflight_io.load(.monotonic) > 0;
+}
+
+/// epoll applies a registration when it is made.
+pub fn hasPendingChanges(self: *const Self) bool {
+    _ = self;
+    return false;
+}
+
+/// From a thread that took `event` with `takeEvents`: latches the edges of
+/// a socket that no op waits for, as a poll would. True when the event
+/// needs nothing more, so the loop's thread need not have it.
+pub fn latchIdle(self: *Self, event: *const linux.epoll_event) bool {
+    if (!eventIsSocket(event)) return false;
+    const fd = eventFd(event);
+    const ev = event.events;
+    const err_hup = ev & (linux.EPOLL.ERR | linux.EPOLL.HUP);
+    // Each way the event reports has to be idle for it to need nothing
+    // more. A way it latched before one that waits gets latched again by
+    // the poll, which is the same.
+    if ((ev & (linux.EPOLL.IN | linux.EPOLL.RDHUP)) != 0 or err_hup != 0) {
+        if (!sockreg.latchIdle(self, fd, .read)) return false;
+    }
+    if ((ev & linux.EPOLL.OUT) != 0 or err_hup != 0) {
+        if (!sockreg.latchIdle(self, fd, .write)) return false;
+    }
+    return true;
+}
+
+/// Whether the next poll has `prefetched` events to handle.
+pub fn hasPrefetched(self: *const Self) bool {
+    return self.prefetched.len > 0;
 }
 
 /// Submit a completion to the backend - infallible.
@@ -594,6 +656,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
 
     switch (op) {
         .group, .timer, .async, .work, .net_lookup, .file_read_all => unreachable, // Managed by the loop
+        .net_recv_multi => unreachable, // The loop's fallback, see capability
 
         // Synchronous operations - complete immediately
         .net_open => {
@@ -633,7 +696,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
         .net_recvmmsg,
         .net_sendmsg,
         .net_sendmmsg,
-        => sockreg.submitIo(self, state, c),
+        => sockreg.submitIo(self, state, op, c),
         .net_poll => sockreg.submitPoll(self, state, c),
         .pipe_poll => {
             const data = c.cast(PipePoll);
@@ -765,21 +828,32 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     // Reset pending changes counter before poll (less aggressive)
     self.pending_changes = 0;
 
+    const prefetched = self.prefetched;
+    self.prefetched = &.{};
+    const prefetched_fired = try self.handleEvents(state, prefetched);
+    if (prefetched.len > 0 and timeout.value == 0) return prefetched_fired;
+
     const n = try self.waitEvents(timeout);
 
     if (n == 0) {
         return true; // Timed out
     }
 
+    return try self.handleEvents(state, self.events[0..n]) or prefetched_fired;
+}
+
+/// Finishes what `events` complete. True when a wall timer fired.
+fn handleEvents(self: *Self, state: *LoopState, events: []const linux.epoll_event) !bool {
     var wall_fired = false;
-    for (self.events[0..n]) |event| {
+    for (events) |event| {
+        if (event.data.u64 & host_tag != 0) continue;
         // Sockets (single-owner path): service the ready directions. ERR/HUP is
         // delivered to both so a pending op on either side returns the error.
         if (eventIsSocket(&event)) {
             const sock_fd = eventFd(&event);
             const ev = event.events;
             const err_hup = ev & (linux.EPOLL.ERR | linux.EPOLL.HUP);
-            if ((ev & linux.EPOLL.IN) != 0 or err_hup != 0)
+            if ((ev & (linux.EPOLL.IN | linux.EPOLL.RDHUP)) != 0 or err_hup != 0)
                 sockreg.service(self, state, sock_fd, .read, &event);
             if ((ev & linux.EPOLL.OUT) != 0 or err_hup != 0)
                 sockreg.service(self, state, sock_fd, .write, &event);
@@ -837,8 +911,14 @@ fn handleEpollError(event: *const std.os.linux.epoll_event, comptime errnoToErro
     const has_error = (event.events & std.os.linux.EPOLL.ERR) != 0;
     const has_hup = (event.events & std.os.linux.EPOLL.HUP) != 0;
     if (!has_error and !has_hup) return null;
+    return socketError(eventFd(event), errnoToError);
+}
 
-    const sock_err = net.getSockError(eventFd(event)) catch return error.Unexpected;
+/// The socket's pending error once epoll reported ERR or HUP. Out of line,
+/// or every arm of checkCompletion carries a getsockopt of its own.
+noinline fn socketError(fd: net.fd_t, comptime errnoToError: fn (net.E) anyerror) ?anyerror {
+    @branchHint(.cold);
+    const sock_err = net.getSockError(fd) catch return error.Unexpected;
     if (sock_err == 0) return null; // No actual error, caller should retry operation
     return errnoToError(@fromBackingInt(@intCast(sock_err)));
 }
