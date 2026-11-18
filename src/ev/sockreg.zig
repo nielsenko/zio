@@ -26,6 +26,7 @@ const os = @import("../os/root.zig");
 const net = @import("../os/net.zig");
 const Loop = @import("loop.zig").Loop;
 const Completion = @import("completion.zig").Completion;
+const single_owner = @import("completion.zig").single_owner;
 const Op = @import("completion.zig").Op;
 const NetConnect = @import("completion.zig").NetConnect;
 const NetAccept = @import("completion.zig").NetAccept;
@@ -100,6 +101,16 @@ const shard_count = 64; // power of two
 pub const Shard = struct {
     mutex: os.Mutex = .init(),
     map: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+
+    /// With `single_owner` the table belongs to one loop, and only the thread
+    /// driving that loop reads or writes it, so there is nothing to lock.
+    pub fn lock(self: *Shard) void {
+        if (!single_owner) self.mutex.lock();
+    }
+
+    pub fn unlock(self: *Shard) void {
+        if (!single_owner) self.mutex.unlock();
+    }
 };
 
 /// Sharded fd -> Entry table shared by every loop in a group. Loops acquire it
@@ -221,9 +232,9 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
     const table = &self.shared.sock_table;
     const shard = table.shardForFd(fd);
 
-    shard.mutex.lock();
+    shard.lock();
     const gop = shard.map.getOrPut(table.allocator, @as(u32, @bitCast(fd))) catch {
-        shard.mutex.unlock();
+        shard.unlock();
         log.err("sock registration table OOM", .{});
         completion.setError(error.Unexpected);
         state.markCompletedFromBackend(completion);
@@ -239,7 +250,7 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
     if (ready.*) {
         ready.* = false;
         if (created and entry.isEmpty()) _ = shard.map.remove(@as(u32, @bitCast(fd)));
-        shard.mutex.unlock();
+        shard.unlock();
         return .retry;
     }
 
@@ -248,7 +259,7 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
         const other_owned_here = entry.ownerPtr(other(dir)).* == self_opaque;
         if (!self.registerSocket(fd, dir, other_owned_here)) {
             if (created and entry.isEmpty()) _ = shard.map.remove(@as(u32, @bitCast(fd)));
-            shard.mutex.unlock();
+            shard.unlock();
             completion.setError(error.Unexpected);
             state.markCompletedFromBackend(completion);
             return .failed;
@@ -266,7 +277,7 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
     completion.prev = null;
     completion.next = null;
     entry.waiters(dir).push(completion);
-    shard.mutex.unlock();
+    shard.unlock();
     return .parked;
 }
 
@@ -276,9 +287,9 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
 pub fn service(self: anytype, state: anytype, fd: net.fd_t, dir: Dir, event: anytype) void {
     const Backend = @TypeOf(self.*);
     const shard = self.shared.sock_table.shardForFd(fd);
-    shard.mutex.lock();
+    shard.lock();
     const entry = shard.map.getPtr(@as(u32, @bitCast(fd))) orelse {
-        shard.mutex.unlock();
+        shard.unlock();
         return;
     };
 
@@ -307,7 +318,7 @@ pub fn service(self: anytype, state: anytype, fd: net.fd_t, dir: Dir, event: any
             },
         }
     }
-    shard.mutex.unlock();
+    shard.unlock();
 
     while (to_finish.pop()) |c| {
         state.markCompletedFromBackend(c);
@@ -335,8 +346,8 @@ pub fn detach(self: anytype, target: *Completion) bool {
     const fd = netHandle(target);
     const dir = dirForOp(target);
     const shard = self.shared.sock_table.shardForFd(fd);
-    shard.mutex.lock();
-    defer shard.mutex.unlock();
+    shard.lock();
+    defer shard.unlock();
     if (target.has_result) return false;
     // A live parked op always has an entry: detach only runs while the op is not
     // yet completed (loop.cancel and cancelLocal both bail on the `.completed`
@@ -354,12 +365,55 @@ pub fn detach(self: anytype, target: *Completion) bool {
     return removed;
 }
 
+/// Gives up every direction `loop` owns, for a loop that leaves the group.
+/// Its poller goes with it, so a direction left in its name would never see
+/// another edge. A direction nobody waits on goes back to unowned, and the
+/// next parker registers it in its own loop. A direction with waiters moves
+/// to the loop of the first one: `registerOn` arms that loop's poller from
+/// this thread, and the loop services every waiter on the next edge.
+pub fn leave(
+    table: *Table,
+    loop: *Loop,
+    comptime registerOn: fn (loop: *Loop, fd: net.fd_t, dir: Dir, other_owned_here: bool) bool,
+) void {
+    const leaving: *anyopaque = @ptrCast(loop);
+    var stranded: usize = 0;
+    for (&table.shards) |*shard| {
+        shard.lock();
+        defer shard.unlock();
+        var it = shard.map.iterator();
+        while (it.next()) |kv| {
+            const fd: net.fd_t = @bitCast(kv.key_ptr.*);
+            const entry = kv.value_ptr;
+            for ([_]Dir{ .read, .write }) |dir| {
+                const owner = entry.ownerPtr(dir);
+                if (owner.* != leaving) continue;
+                owner.* = null;
+                const first = entry.waiters(dir).head orelse continue;
+                const heir = first.getLoop().?;
+                // The loop's own operations finished before it left.
+                std.debug.assert(heir != loop);
+                const heir_opaque: *anyopaque = @ptrCast(heir);
+                const other_owned_here = entry.ownerPtr(other(dir)).* == heir_opaque;
+                if (registerOn(heir, fd, dir, other_owned_here)) {
+                    owner.* = heir_opaque;
+                } else {
+                    // Unowned, the waiters wait for the next parker's
+                    // registration.
+                    stranded += 1;
+                }
+            }
+        }
+    }
+    if (stranded > 0) log.err("sock table: no loop took over {} socket directions after their owner left", .{stranded});
+}
+
 /// Tear down the shared registration for a socket fd about to be closed. Closing
 /// the fd removes it from every poller at the kernel level, so this only drops
 /// the software bookkeeping (for all loops at once) plus this loop's poller entry.
 pub fn unregister(self: anytype, fd: net.fd_t) void {
     const shard = self.shared.sock_table.shardForFd(fd);
-    shard.mutex.lock();
+    shard.lock();
     if (shard.map.getPtr(@as(u32, @bitCast(fd)))) |entry| {
         // Closing an fd with ops still parked on it would orphan those
         // completions (removed here without finishing) and leak their
@@ -370,32 +424,84 @@ pub fn unregister(self: anytype, fd: net.fd_t) void {
         std.debug.assert(entry.waiters(.write).head == null);
     }
     _ = shard.map.remove(@as(u32, @bitCast(fd)));
-    shard.mutex.unlock();
+    shard.unlock();
     self.unregisterCleanup(fd);
 }
 
 /// Generic submit for socket read/write/accept-family ops: try the syscall
 /// optimistically (reusing checkCompletion with a no-error event) and only park
 /// on WouldBlock. Draining to EAGAIN first is what makes edge-triggered safe.
-pub fn submitIo(self: anytype, state: anytype, c: *Completion) void {
+/// A receive with `RecvFlags.poll_first` parks first: its caller's last read
+/// drained the socket, and an edge since then makes the park retry. Unless
+/// the loop's tries of such receives mostly find bytes, see `poll_first_try`.
+pub fn submitIo(self: anytype, state: anytype, comptime op: Op, c: *Completion) void {
     const Backend = @TypeOf(self.*);
     const fd = netHandle(c);
     const dir = dirForOp(c);
+    const poll_first = pollFirst(op, c);
+    if (poll_first and !state.poll_first_try) {
+        state.poll_first_parked += 1;
+        if (state.poll_first_parked < poll_first_sample) switch (park(self, state, fd, c)) {
+            .parked, .failed => return,
+            .retry => {},
+        };
+        state.poll_first_parked = 0;
+    }
     var probe = Backend.probeEvent(fd, dir);
+    var first = poll_first;
     while (true) {
         switch (Backend.checkCompletion(c, &probe)) {
             .completed => {
+                if (first) pollFirstTried(state, true);
                 // Inline finish (flags permitting) lets a bulk sender batch
                 // until WouldBlock instead of paying a poll per chunk (#525).
                 state.markCompletedFromBackend(c);
                 return;
             },
-            .requeue => switch (park(self, state, fd, c)) {
-                .parked, .failed => return,
-                .retry => {}, // loop and retry the syscall
+            .requeue => {
+                if (first) pollFirstTried(state, false);
+                first = false;
+                switch (park(self, state, fd, c)) {
+                    .parked, .failed => return,
+                    .retry => {}, // loop and retry the syscall
+                }
             },
         }
     }
+}
+
+/// While poll_first receives park first, one in this many tries the socket,
+/// so the loop sees when they would find bytes.
+pub const poll_first_sample = 16;
+/// The tries a loop counts before it picks the way of poll_first receives.
+pub const poll_first_window = 64;
+
+/// Counts a try of a poll_first receive. At the end of a window the loop's
+/// receives try first if three in four tries found bytes, and park first if
+/// one in four or fewer did.
+fn pollFirstTried(state: anytype, hit: bool) void {
+    state.poll_first_tries += 1;
+    if (hit) state.poll_first_hits += 1;
+    if (state.poll_first_tries < poll_first_window) return;
+    if (state.poll_first_hits * 4 >= poll_first_window * 3) {
+        state.poll_first_try = true;
+    } else if (state.poll_first_hits * 4 <= poll_first_window) {
+        state.poll_first_try = false;
+    }
+    state.poll_first_tries = 0;
+    state.poll_first_hits = 0;
+}
+
+/// Whether `c` is a receive that waits for readiness before its first
+/// attempt, see `RecvFlags.poll_first`. `op` is `c.op`, and false at compile
+/// time for an operation that has no such flag.
+inline fn pollFirst(comptime op: Op, c: *Completion) bool {
+    const flags = switch (op) {
+        .net_recv => c.cast(NetRecv).flags,
+        .net_recvmsg => c.cast(NetRecvMsg).flags,
+        else => return false,
+    };
+    return flags.poll_first and !flags.dontwait;
 }
 
 /// Generic connect submit: try connect() first, register on WouldBlock.
