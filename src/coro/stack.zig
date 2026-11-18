@@ -27,6 +27,10 @@ const SigInt = if (is_pre_016) c_int else posix.SIG;
 // Stack growth signal handler state (POSIX only)
 /// The alternate signal stack `installAltStack` mapped on this thread.
 threadlocal var altstack_mem: ?[]u8 = null;
+/// The smaller stack `installAltStack` replaced on this thread.
+threadlocal var altstack_replaced: ?posix.stack_t = null;
+/// The stack `installAltStack` installed in its place.
+threadlocal var altstack_installed: posix.stack_t = undefined;
 var signal_handler_refcount: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 var old_sigsegv_action: posix.Sigaction = undefined;
 var old_sigbus_action: posix.Sigaction = undefined;
@@ -499,18 +503,31 @@ pub fn setupStackGrowth() !void {
 
 /// Gives the calling thread an alternate signal stack for the growth
 /// handler to run on, unless it has one of at least `SIGSTKSZ` already, as
-/// a thread from `std.Thread` does. Idempotent. A stack this maps stays
-/// until `releaseAltStack` runs on this thread.
+/// a thread from `std.Thread` does. Idempotent. For a thread that runs
+/// coroutines under another thread's `setupStackGrowth`.
+///
+/// Attaches std's per-thread stack when `std.options.signal_stack_size`
+/// is at least `SIGSTKSZ`. Otherwise maps one, which stays until
+/// `releaseAltStack` runs on this thread. Either stack replaces a smaller
+/// one the thread has, until `releaseAltStack` puts that one back.
 ///
 /// Every call asks the kernel again. Whoever installed the thread's stack
 /// can take it away between two calls.
-fn installAltStack() !void {
+pub fn installAltStack() !void {
     if (builtin.os.tag == .windows or builtin.os.tag == .openbsd) return;
 
     const altstack_size = posix.SIGSTKSZ;
     var current: posix.stack_t = undefined;
     try posix.sigaltstack(null, &current);
     if (current.flags & posix.SS.DISABLE == 0 and current.size >= altstack_size) return;
+    const replaced: ?posix.stack_t = if (current.flags & posix.SS.DISABLE == 0) current else null;
+
+    if ((std.options.signal_stack_size orelse 0) >= altstack_size) {
+        std.Thread.maybeAttachSignalStack();
+        try posix.sigaltstack(null, &altstack_installed);
+        altstack_replaced = replaced;
+        return;
+    }
 
     const mem = altstack_mem orelse try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(page_size), altstack_size);
     errdefer if (altstack_mem == null) std.heap.page_allocator.free(mem);
@@ -524,13 +541,27 @@ fn installAltStack() !void {
     try posix.sigaltstack(&stack, null);
 
     altstack_mem = mem;
+    altstack_installed = stack;
+    altstack_replaced = replaced;
 }
 
 /// Unmaps the stack `installAltStack` mapped on this thread, for a thread
-/// that stops running coroutines. Disables it first while it is still the
-/// thread's stack. A stack the thread had of its own stays as it is.
-fn releaseAltStack() void {
+/// that stops running coroutines. Puts back the smaller stack that
+/// `installAltStack` replaced, while the thread's stack is still the one
+/// that replaced it. Disables a mapped stack that replaced none, while it
+/// is still the thread's stack. std's per-thread stack where it replaced
+/// none, and a stack of at least `SIGSTKSZ` the thread had of its own,
+/// stay as they are.
+pub fn releaseAltStack() void {
     if (builtin.os.tag == .windows or builtin.os.tag == .openbsd) return;
+    if (altstack_replaced) |replaced| {
+        var current: posix.stack_t = undefined;
+        posix.sigaltstack(null, &current) catch return;
+        if (current.flags & posix.SS.DISABLE == 0 and current.sp == altstack_installed.sp) {
+            posix.sigaltstack(&replaced, null) catch return;
+        }
+        altstack_replaced = null;
+    }
     const mem = altstack_mem orelse return;
 
     var current: posix.stack_t = undefined;
@@ -874,6 +905,40 @@ test "Stack: recycle" {
     try std.testing.expect(stack.base - stack.limit == committed_len);
 }
 
+test "installAltStack: a thread without a signal stack gets std's thread-local one" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .openbsd) return error.SkipZigTest;
+    const std_size = std.options.signal_stack_size orelse return error.SkipZigTest;
+    if (std_size < posix.SIGSTKSZ) return error.SkipZigTest;
+
+    const Thread = struct {
+        fn run(result: *anyerror!posix.stack_t, mapped: *bool) void {
+            result.* = dropAndInstall();
+            mapped.* = altstack_mem != null;
+        }
+
+        /// A thread from `std.Thread` has std's stack already. A host's
+        /// own thread need not, so this one gives it up first.
+        fn dropAndInstall() !posix.stack_t {
+            // macOS wants a valid size even to disable a stack.
+            var disable = posix.stack_t{ .flags = posix.SS.DISABLE, .sp = null, .size = posix.MINSIGSTKSZ };
+            try posix.sigaltstack(&disable, null);
+            try installAltStack();
+            var current: posix.stack_t = undefined;
+            try posix.sigaltstack(null, &current);
+            return current;
+        }
+    };
+    var result: anyerror!posix.stack_t = error.NotRun;
+    var mapped = true;
+    const thread = try std.Thread.spawn(.{}, Thread.run, .{ &result, &mapped });
+    thread.join();
+    const stack = try result;
+    try std.testing.expect(stack.flags & posix.SS.DISABLE == 0);
+    try std.testing.expectEqual(std_size, stack.size);
+    try std.testing.expect(!mapped);
+}
+
 test "installAltStack: a thread gets a stack again after the owner of its stack took it away" {
     if (builtin.single_threaded) return error.SkipZigTest;
     if (builtin.os.tag == .windows or builtin.os.tag == .openbsd) return error.SkipZigTest;
@@ -949,6 +1014,44 @@ test "releaseAltStack: unmaps the stack installAltStack mapped, and leaves one i
     const outcome = try result;
     try std.testing.expect(outcome.disabled);
     try std.testing.expect(outcome.other_kept);
+}
+
+test "releaseAltStack: puts back the smaller stack installAltStack replaced" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .openbsd) return error.SkipZigTest;
+
+    const Thread = struct {
+        const Outcome = struct { replaced: bool, back: bool };
+
+        fn run(result: *anyerror!Outcome) void {
+            result.* = installAndRelease();
+        }
+
+        fn installAndRelease() !Outcome {
+            var current: posix.stack_t = undefined;
+
+            // Half of `SIGSTKSZ` is below the kernel's minimum on aarch64 Linux.
+            var own: [posix.SIGSTKSZ * 3 / 4]u8 align(16) = undefined;
+            var stack = posix.stack_t{ .flags = 0, .sp = &own, .size = own.len };
+            try posix.sigaltstack(&stack, null);
+            try installAltStack();
+            try posix.sigaltstack(null, &current);
+            const replaced = current.flags & posix.SS.DISABLE == 0 and current.size >= posix.SIGSTKSZ;
+
+            releaseAltStack();
+            try posix.sigaltstack(null, &current);
+            const back = current.flags & posix.SS.DISABLE == 0 and current.sp == stack.sp and current.size == stack.size;
+            var disable = posix.stack_t{ .flags = posix.SS.DISABLE, .sp = null, .size = posix.MINSIGSTKSZ };
+            try posix.sigaltstack(&disable, null);
+            return .{ .replaced = replaced, .back = back and altstack_mem == null };
+        }
+    };
+    var result: anyerror!Thread.Outcome = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Thread.run, .{&result});
+    thread.join();
+    const outcome = try result;
+    try std.testing.expect(outcome.replaced);
+    try std.testing.expect(outcome.back);
 }
 
 pub fn crashHandler() void {
