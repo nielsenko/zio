@@ -37,6 +37,7 @@ pub const supports_recvmmsg = net.has_recvmmsg;
 
 pub fn capability(comptime op: Op) Support {
     return switch (op) {
+        .net_recv_multi => .no,
         .file_read_streaming, .file_write_streaming => .maybe,
         .net_send_file,
         .file_open,
@@ -196,6 +197,11 @@ pub fn deinit(self: *Self) void {
 pub fn hostHandle(self: *const Self) ?net.fd_t {
     _ = self;
     return null;
+}
+
+/// See `Loop.adoptWakeThread`. Wakes go to a descriptor here.
+pub fn adoptWakeThread(self: *Self) void {
+    _ = self;
 }
 
 pub fn wake(self: *Self, state: *LoopState) void {
@@ -440,6 +446,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
 
     switch (op) {
         .group, .timer, .async, .work => unreachable, // Managed by the loop
+        .net_recv_multi => unreachable, // The loop's fallback, see capability
 
         // Synchronous operations - complete immediately
         .net_open => {

@@ -165,6 +165,13 @@ pub const RuntimeOptions = struct {
     enable_main_executor: bool = true,
     /// DNS resolver configuration.
     dns: DnsOptions = .{},
+    /// Loop group the executors join instead of the runtime's own. Runtimes
+    /// sharing a group share the backend state, which on IOCP is the
+    /// completion port a socket is bound to for life: a stream accepted on one
+    /// runtime can then be read on another. Must outlive every runtime in it.
+    /// Under `.single_executor` scheduling a group holds one loop, so only
+    /// one runtime can join it.
+    loop_group: ?*ev.LoopGroup = null,
 };
 
 pub const DnsOptions = struct {
@@ -700,7 +707,7 @@ pub const Executor = struct {
         try self.loop.init(.{
             .allocator = self.runtime.allocator,
             .thread_pool = &self.runtime.thread_pool,
-            .loop_group = &self.runtime.loop_group,
+            .loop_group = self.runtime.options.loop_group orelse &self.runtime.loop_group,
         });
         errdefer self.loop.deinit();
 
@@ -1330,13 +1337,29 @@ pub const Executor = struct {
     /// the home executor's own (migration off, stays home).
     /// Safe builds: count a wake from a thread that is not an executor of the
     /// task's runtime, so `Runtime.deinit` can report one still in progress.
+    /// Where runtimes can share a loop group, an executor of another runtime
+    /// counts as external instead, see `beginCrossRuntimeWake`.
     fn beginForeignWakeCheck(task: *AnyTask) ?*Runtime {
         const rt = task.runtime;
         if (getCurrentExecutorOrNull()) |exec| {
-            if (exec.runtime == rt) return null;
+            if (multi_executor or exec.runtime == rt) return null;
         }
         _ = rt.foreign_wakes.fetchAdd(1, .monotonic);
         return rt;
+    }
+
+    /// The task's runtime, when an executor of another runtime wakes the
+    /// task. Runtimes in one loop group service each other's sockets, so
+    /// the wake can come from a loop thread of the other runtime, which the
+    /// program has no way to stop before `Runtime.deinit`. The wake holds
+    /// the external-wake count of the task's runtime, which `deinit` waits
+    /// for. Under `.single_executor` scheduling a group holds one loop, and
+    /// no wake takes this path.
+    fn beginCrossRuntimeWake(task: *AnyTask) ?*Runtime {
+        const exec = getCurrentExecutorOrNull() orelse return null;
+        if (exec.runtime == task.runtime) return null;
+        task.runtime.beginExternalWake();
+        return task.runtime;
     }
 
     fn endForeignWakeCheck(rt: ?*Runtime) void {
@@ -1345,6 +1368,11 @@ pub const Executor = struct {
 
     fn scheduleTaskRemote(self: *Executor, task: *AnyTask) void {
         std.debug.assert(task != &self.main_task);
+        if (multi_executor and std.debug.runtime_safety) {
+            if (getCurrentExecutorOrNull()) |exec| {
+                std.debug.assert(exec.runtime == self.runtime or self.runtime.external_wakes.load(.monotonic) > 0);
+            }
+        }
 
         self.run_queue.overflow.push(&task.awaitable.wait_node);
         self.loop.wake();
@@ -1368,6 +1396,8 @@ pub const Executor = struct {
     ///
     /// May migrate the task to the current executor for cache locality.
     pub fn scheduleTask(task: *AnyTask, comptime kind: AnyTask.WakeKind) void {
+        const cross_rt = if (multi_executor) beginCrossRuntimeWake(task) else null;
+        defer if (cross_rt) |rt| rt.endExternalWake();
         const foreign_rt = if (compat.is_safe) beginForeignWakeCheck(task) else {};
         defer if (compat.is_safe) endForeignWakeCheck(foreign_rt);
 
@@ -1871,6 +1901,7 @@ pub const Runtime = struct {
             .main_executor = undefined,
             .stack_pool = .init(options.stack_pool),
             .resolver = if (options.dns.custom_resolver) dns.Resolver.init(allocator) else null,
+            .loop_group = .{ .allocator = allocator },
         };
         errdefer if (self.resolver) |*r| r.deinit();
 
@@ -2063,7 +2094,8 @@ pub const Runtime = struct {
     /// every thread outside the runtime that wakes its tasks (by setting an
     /// `Event`, sending on a channel, and so on) must have stopped doing so:
     /// a wake still in progress can touch an executor after it is freed.
-    /// Safe builds panic when they catch either.
+    /// Safe builds panic when they catch either. A wake from an executor of
+    /// another runtime in the loop group is one zio waits for.
     pub fn deinit(self: *Runtime) void {
         const allocator = self.allocator;
 
@@ -2735,7 +2767,7 @@ test "Loop: the host handle and the next timer deadline" {
 
     const deadline = loop.nextTimerDeadline().?;
     try std.testing.expect(deadline.toMilliseconds() <= 30);
-    // A Windows handle is a SOCKET, and no Windows backend has one.
+    // A Windows handle is a pointer, with no sign to check.
     if (builtin.os.tag != .windows) {
         if (loop.hostHandle()) |fd| try std.testing.expect(fd >= 0);
     }
@@ -2815,6 +2847,433 @@ test "Executor.tick: the tick after a wake leaves the host handle quiet" {
 
     try std.testing.expect(loop.prepareHostWait());
     try std.testing.expect(!try testReadable(fd, 0));
+}
+
+test "Executor.tick: a host may tick from a different thread each time" {
+    if (builtin.single_threaded or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (ringRefusesOtherThreads()) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const net = @import("net.zig");
+    const os_net = @import("os/net.zig");
+    const fds = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer os_net.close(fds[0]);
+    defer os_net.close(fds[1]);
+
+    // Each read the task submits, it submits on the thread of that tick.
+    const Task = struct {
+        fn run(fd: os_net.fd_t, reads: *std.atomic.Value(u32)) !void {
+            for (0..5) |_| {
+                var buf: [1]u8 = undefined;
+                var iov: [1]os.iovec = undefined;
+                _ = try net.readBuf(fd, .fromSlice(&buf, &iov), .none);
+                _ = reads.fetchAdd(1, .release);
+            }
+        }
+    };
+    const Host = struct {
+        fn tick(executor: *Executor, failed: *bool) void {
+            HostThread.enter(executor) catch {
+                failed.* = true;
+                return;
+            };
+            defer HostThread.leave(executor);
+            _ = executor.tick(.fromMilliseconds(5)) catch {
+                failed.* = true;
+            };
+        }
+    };
+    var reads = std.atomic.Value(u32).init(0);
+    var handle = try runtime.spawn(Task.run, .{ fds[0], &reads });
+    defer handle.cancel();
+
+    var failed = false;
+    var threads: usize = 0;
+    while (reads.load(.acquire) < 5) : (threads += 1) {
+        try std.testing.expect(threads < 1000);
+        _ = try os_net.send(fds[1], &.{os.iovecConstFromSlice("x")}, .{});
+        const thread = try std.Thread.spawn(.{}, Host.tick, .{ &runtime.main_executor, &failed });
+        thread.join();
+        try std.testing.expect(!failed);
+    }
+}
+
+test "Executor.tick: a host cancels a task parked in a read, and the runtime shuts down" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const net = @import("net.zig");
+    const os_net = @import("os/net.zig");
+    const fds = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer os_net.close(fds[0]);
+    defer os_net.close(fds[1]);
+
+    const Task = struct {
+        fn run(fd: os_net.fd_t) !void {
+            var buf: [1]u8 = undefined;
+            var iov: [1]os.iovec = undefined;
+            _ = try net.readBuf(fd, .fromSlice(&buf, &iov), .none);
+        }
+    };
+    var handle = try runtime.spawn(Task.run, .{fds[0]});
+    _ = try runtime.main_executor.tick(.zero);
+    try std.testing.expect(!handle.hasResult());
+
+    handle.cancel();
+
+    try std.testing.expectError(error.Canceled, handle.getResult());
+}
+
+/// What a host does itself to tick from another thread than the one that
+/// initialized the runtime. Every name here is one a host outside zio can
+/// reach.
+const HostThread = struct {
+    const coro = @import("coro/root.zig");
+
+    fn enter(executor: *Executor) !void {
+        Executor.current_DO_NOT_ACCESS_DIRECTLY = executor;
+        executor.loop.adoptThread();
+        try coro.installAltStack();
+    }
+
+    fn leave(executor: *Executor) void {
+        Executor.current_DO_NOT_ACCESS_DIRECTLY = null;
+        coro.Coroutine.clearCurrent();
+        executor.loop.releaseThread();
+        coro.releaseAltStack();
+    }
+};
+
+/// Whether the loop is a SINGLE_ISSUER io_uring ring, which refuses every
+/// thread but the one that created it. The Linux backend picks io_uring at
+/// runtime unless one is named.
+fn ringRefusesOtherThreads() bool {
+    if (builtin.os.tag != .linux or !zio_options.io_uring_single_issuer) return false;
+    const backend = zio_options.backend orelse .linux;
+    return backend == .linux or backend == .io_uring;
+}
+
+test "Executor.tick: a task grows its stack on a host thread that had no signal stack" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (ringRefusesOtherThreads()) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const Task = struct {
+        fn recurse(depth: u32) u8 {
+            var buffer: [1024]u8 = undefined;
+            @memset(&buffer, @truncate(depth));
+            // Escaping, the buffer stays in each frame in every build mode.
+            std.mem.doNotOptimizeAway(&buffer);
+            if (depth == 0) return buffer[0];
+            return recurse(depth - 1) +% buffer[0];
+        }
+
+        // A MiB of frames, past the 256 KiB a stack starts with.
+        fn run(done: *bool) void {
+            std.mem.doNotOptimizeAway(recurse(1024));
+            done.* = true;
+        }
+    };
+    const Host = struct {
+        fn tick(executor: *Executor, result: *anyerror!void) void {
+            result.* = dropAltStackAndTick(executor);
+        }
+
+        /// A thread from `std.Thread` has an alternate signal stack. A
+        /// host's own thread need not, so this one gives its stack up.
+        fn dropAltStackAndTick(executor: *Executor) !void {
+            if (builtin.os.tag != .windows and builtin.os.tag != .openbsd) {
+                // macOS wants a valid size even to disable a stack.
+                var disable = os.posix.stack_t{ .flags = os.posix.SS.DISABLE, .sp = null, .size = os.posix.MINSIGSTKSZ };
+                try os.posix.sigaltstack(&disable, null);
+            }
+            try HostThread.enter(executor);
+            defer HostThread.leave(executor);
+            _ = try executor.tick(.zero);
+        }
+    };
+    var done = false;
+    var handle = try runtime.spawn(Task.run, .{&done});
+    defer handle.cancel();
+
+    var result: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{}, Host.tick, .{ &runtime.main_executor, &result });
+    thread.join();
+    try result;
+    try std.testing.expect(done);
+}
+
+test "Loop.adoptWakeThread: a wake from another thread ends the wait of a tick on the adopting thread" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (ringRefusesOtherThreads()) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const Event = @import("sync/Event.zig");
+    const Task = struct {
+        fn run(event: *Event, done: *bool) !void {
+            try event.wait();
+            done.* = true;
+        }
+    };
+    const Setter = struct {
+        fn run(event: *Event) void {
+            os.time.sleep(.fromMilliseconds(50));
+            event.set();
+        }
+    };
+    const Host = struct {
+        fn tick(executor: *Executor, elapsed_ms: *u64, failed: *bool) void {
+            HostThread.enter(executor) catch {
+                failed.* = true;
+                return;
+            };
+            defer HostThread.leave(executor);
+            // The host waits inside the tick, so the wakes come here.
+            executor.loop.adoptWakeThread();
+            const start = Timestamp.now(.monotonic);
+            _ = executor.tick(.fromSeconds(2)) catch {
+                failed.* = true;
+            };
+            elapsed_ms.* = start.untilNow(.monotonic).toMilliseconds();
+        }
+    };
+    var event = Event.init;
+    var done = false;
+    var handle = try runtime.spawn(Task.run, .{ &event, &done });
+    defer handle.cancel();
+    while (try runtime.main_executor.tick(.zero)) {}
+
+    var elapsed_ms: u64 = 0;
+    var failed = false;
+    const setter = try std.Thread.spawn(.{}, Setter.run, .{&event});
+    defer setter.join();
+    const host = try std.Thread.spawn(.{}, Host.tick, .{ &runtime.main_executor, &elapsed_ms, &failed });
+    host.join();
+    try std.testing.expect(!failed);
+    try std.testing.expect(elapsed_ms < 1000);
+
+    while (try runtime.main_executor.tick(.zero)) {}
+    try std.testing.expect(done);
+}
+
+test "Executor.tick: a wake ends the wait of a tick on a thread the host did not give the wakes to" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (ringRefusesOtherThreads()) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+    const loop = &runtime.main_executor.loop;
+
+    const Event = @import("sync/Event.zig");
+    const Task = struct {
+        fn run(event: *Event, done: *bool) !void {
+            try event.wait();
+            done.* = true;
+        }
+    };
+    const Setter = struct {
+        fn run(event: *Event) void {
+            os.time.sleep(.fromMilliseconds(50));
+            event.set();
+        }
+    };
+    const Host = struct {
+        /// Takes the wakes, as a host's waiting thread does, and stays
+        /// alive until the test is done.
+        fn wait(host_loop: *ev.Loop, adopted: *os.ResetEvent, finished: *os.ResetEvent) void {
+            host_loop.adoptWakeThread();
+            adopted.set();
+            finished.wait();
+        }
+    };
+    var event = Event.init;
+    var done = false;
+    var handle = try runtime.spawn(Task.run, .{ &event, &done });
+    defer handle.cancel();
+    while (try runtime.main_executor.tick(.zero)) {}
+
+    var adopted: os.ResetEvent = .init();
+    var finished: os.ResetEvent = .init();
+    const host = try std.Thread.spawn(.{}, Host.wait, .{ loop, &adopted, &finished });
+    defer host.join();
+    defer finished.set();
+    // The wakes come back here before the host thread exits.
+    defer loop.adoptWakeThread();
+    adopted.wait();
+
+    const setter = try std.Thread.spawn(.{}, Setter.run, .{&event});
+    defer setter.join();
+    const start = Timestamp.now(.monotonic);
+    _ = try runtime.main_executor.tick(.fromSeconds(2));
+    try std.testing.expect(start.untilNow(.monotonic).toMilliseconds() < 1000);
+    try std.testing.expect(done);
+}
+
+test "Executor.tick: a real-clock timer ends the wait of a tick on another thread than the one that armed it" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const Task = struct {
+        fn run(done: *bool) !void {
+            var timer = ev.Timer.initClock(.{ .duration = .fromMilliseconds(300) }, .real);
+            try common.waitForIo(&timer.c);
+            done.* = true;
+        }
+    };
+    const Host = struct {
+        fn tick(executor: *Executor, failed: *bool) void {
+            HostThread.enter(executor) catch {
+                failed.* = true;
+                return;
+            };
+            defer HostThread.leave(executor);
+            _ = executor.tick(.zero) catch {
+                failed.* = true;
+            };
+        }
+    };
+    var done = false;
+    var handle = try runtime.spawn(Task.run, .{&done});
+    defer handle.cancel();
+
+    // The poll of the tick on this thread arms the waitable timer.
+    var failed = false;
+    const thread = try std.Thread.spawn(.{}, Host.tick, .{ &runtime.main_executor, &failed });
+    thread.join();
+    try std.testing.expect(!failed);
+
+    const start = Timestamp.now(.monotonic);
+    while (!done) {
+        _ = try runtime.main_executor.tick(.fromSeconds(5));
+        try std.testing.expect(start.untilNow(.monotonic).toMilliseconds() < 2000);
+    }
+}
+
+test "Executor.run: gives the wakes back to the thread the host gave them to" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const Host = struct {
+        /// Takes the wakes, as a host's waiting thread does, and stays
+        /// alive until the test is done with its id.
+        fn wait(loop: *ev.Loop, adopted: *os.ResetEvent, done: *os.ResetEvent) void {
+            loop.adoptWakeThread();
+            adopted.set();
+            done.wait();
+        }
+    };
+    var adopted: os.ResetEvent = .init();
+    var done: os.ResetEvent = .init();
+    const host = try std.Thread.spawn(.{}, Host.wait, .{ &runtime.main_executor.loop, &adopted, &done });
+    defer host.join();
+    defer done.set();
+    adopted.wait();
+    const backend = &runtime.main_executor.loop.backend;
+    const host_thread = backend.wake_thread_id;
+
+    // Joining makes the main task wait, which runs the executor here.
+    const Task = struct {
+        fn run() void {}
+    };
+    var handle = try runtime.spawn(Task.run, .{});
+    handle.join();
+    try std.testing.expectEqual(host_thread, backend.wake_thread_id);
+}
+
+test "Loop.adoptWakeThread: a wake ends the wait of a thread that adopted the wakes while a tick had them on loan" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+    const loop = &runtime.main_executor.loop;
+
+    const Host = struct {
+        /// Waits in a poll that borrows the wakes from the thread that
+        /// initialized the runtime.
+        fn tick(executor: *Executor, failed: *bool) void {
+            HostThread.enter(executor) catch {
+                failed.* = true;
+                return;
+            };
+            defer HostThread.leave(executor);
+            _ = executor.tick(.fromMilliseconds(500)) catch {
+                failed.* = true;
+            };
+        }
+
+        /// Adopts the wakes during that poll. Once the tick is over, it
+        /// waits on the port as a host does.
+        fn wait(host_loop: *ev.Loop, ticker: std.Thread, waiting: *os.ResetEvent, elapsed_ms: *u64) void {
+            // The poll announces its sleep once it has borrowed the wakes.
+            for (0..1000) |_| {
+                if (host_loop.state.wake_requested.load(.acquire) != 0) break;
+                os.time.sleep(.fromMilliseconds(1));
+            }
+            host_loop.adoptWakeThread();
+            ticker.join();
+
+            _ = host_loop.prepareHostWait();
+            waiting.set();
+            var entries: [1]os.windows.OVERLAPPED_ENTRY = undefined;
+            var removed: u32 = 0;
+            const start = Timestamp.now(.monotonic);
+            _ = os.windows.GetQueuedCompletionStatusEx(host_loop.hostHandle().?, &entries, 1, &removed, 2000, os.windows.TRUE);
+            elapsed_ms.* = start.untilNow(.monotonic).toMilliseconds();
+        }
+    };
+    var failed = false;
+    var waiting: os.ResetEvent = .init();
+    var elapsed_ms: u64 = 0;
+    const ticker = try std.Thread.spawn(.{}, Host.tick, .{ &runtime.main_executor, &failed });
+    const host = std.Thread.spawn(.{}, Host.wait, .{ loop, ticker, &waiting, &elapsed_ms }) catch |err| {
+        ticker.join();
+        return err;
+    };
+    waiting.wait();
+    loop.wake();
+    host.join();
+    // The host thread is gone, so the wakes come back here.
+    loop.adoptWakeThread();
+    try std.testing.expect(!failed);
+    try std.testing.expect(elapsed_ms < 1000);
+}
+
+test "Executor.tick: a host shuts down on another thread than the one that started the runtime" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (ringRefusesOtherThreads()) return error.SkipZigTest;
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    HostThread.leave(&runtime.main_executor);
+    try std.testing.expectEqual(null, getCurrentExecutorOrNull());
+    try std.testing.expectEqual(null, Coroutine.getCurrent());
+
+    const Task = struct {
+        fn run() !void {
+            try sleep(.fromSeconds(10));
+        }
+    };
+    const Host = struct {
+        fn shutDown(rt: *Runtime) !void {
+            try HostThread.enter(&rt.main_executor);
+            var handle = try rt.spawn(Task.run, .{});
+            _ = try rt.main_executor.tick(.zero);
+            try std.testing.expect(!handle.hasResult());
+            handle.cancel();
+            try std.testing.expectError(error.Canceled, handle.getResult());
+            rt.deinit();
+        }
+
+        fn run(rt: *Runtime, result: *anyerror!void) void {
+            result.* = shutDown(rt);
+        }
+    };
+    var result: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{}, Host.run, .{ runtime, &result });
+    thread.join();
+    try result;
 }
 
 test "Runtime: implicit run" {
@@ -3746,6 +4205,238 @@ test "runtime: disable main executor" {
     var handle = try runtime.spawn(compute, .{21});
     const result = handle.join();
     try std.testing.expectEqual(42, result);
+}
+
+test "runtime: a stream accepted on one runtime is read on another in the same loop group" {
+    if (!multi_executor) return error.SkipZigTest;
+
+    const net = @import("net.zig");
+    var group: ev.LoopGroup = .{};
+    const acceptor = try Runtime.init(std.testing.allocator, .{
+        .enable_main_executor = false,
+        .loop_group = &group,
+    });
+    defer acceptor.deinit();
+    const reader = try Runtime.init(std.testing.allocator, .{
+        .enable_main_executor = false,
+        .loop_group = &group,
+    });
+    defer reader.deinit();
+
+    const Acceptor = struct {
+        fn run(port: *std.atomic.Value(u16), bound: *os.ResetEvent) !net.Stream {
+            const addr = try net.IpAddress.parseIp4("127.0.0.1", 0);
+            const server = try addr.listen(.{});
+            defer server.close();
+            port.store(server.socket.address.ip.getPort(), .release);
+            bound.set();
+            return server.accept(.{});
+        }
+    };
+    const Client = struct {
+        fn run(port: u16) !void {
+            const addr = try net.IpAddress.parseIp4("127.0.0.1", port);
+            var stream = try net.tcpConnectToAddress(addr, .{});
+            defer stream.close();
+            var write_buffer: [16]u8 = undefined;
+            var writer = stream.writer(&write_buffer);
+            try writer.interface.writeAll("hello\n");
+            try writer.interface.flush();
+        }
+    };
+    const Reader = struct {
+        fn run(stream: net.Stream) !bool {
+            defer stream.close();
+            var read_buffer: [16]u8 = undefined;
+            var r = stream.reader(&read_buffer);
+            const line = try r.interface.takeDelimiterExclusive('\n');
+            return std.mem.eql(u8, "hello", line);
+        }
+    };
+
+    var port = std.atomic.Value(u16).init(0);
+    var bound: os.ResetEvent = .init();
+    var accepting = try acceptor.spawn(Acceptor.run, .{ &port, &bound });
+    bound.wait();
+    var client = try reader.spawn(Client.run, .{port.load(.acquire)});
+    const stream = try accepting.join();
+    try client.join();
+
+    var reading = try reader.spawn(Reader.run, .{stream});
+    try std.testing.expect(try reading.join());
+}
+
+test "runtime: the first runtime of a loop group leaves no memory behind in the group" {
+    if (!multi_executor) return error.SkipZigTest;
+
+    const net = @import("net.zig");
+    var group: ev.LoopGroup = .{ .allocator = std.testing.allocator };
+    var first_allocator: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = first_allocator.deinit();
+    const first = try Runtime.init(first_allocator.allocator(), .{
+        .enable_main_executor = false,
+        .loop_group = &group,
+    });
+    const second = try Runtime.init(std.testing.allocator, .{
+        .enable_main_executor = false,
+        .loop_group = &group,
+    });
+    defer second.deinit();
+
+    const Acceptor = struct {
+        fn run(port: *std.atomic.Value(u16), bound: *os.ResetEvent) !void {
+            const addr = try net.IpAddress.parseIp4("127.0.0.1", 0);
+            const server = try addr.listen(.{});
+            defer server.close();
+            port.store(server.socket.address.ip.getPort(), .release);
+            bound.set();
+            const stream = try server.accept(.{});
+            stream.close();
+        }
+    };
+    const Client = struct {
+        fn run(port: u16) !void {
+            // Late, so the accept waits on the socket table.
+            try sleep(.fromMilliseconds(50));
+            const addr = try net.IpAddress.parseIp4("127.0.0.1", port);
+            const stream = try net.tcpConnectToAddress(addr, .{});
+            stream.close();
+        }
+    };
+    var port = std.atomic.Value(u16).init(0);
+    var bound: os.ResetEvent = .init();
+    var accepting = try second.spawn(Acceptor.run, .{ &port, &bound });
+    bound.wait();
+    var client = try second.spawn(Client.run, .{port.load(.acquire)});
+    try accepting.join();
+    try client.join();
+
+    first.deinit();
+    try std.testing.expectEqual(0, first_allocator.detectLeaks());
+}
+
+/// Waits until a task parks a read on `fd` in the loop group's socket table.
+fn waitForSocketReader(group: *ev.LoopGroup, fd: os.net.fd_t) !void {
+    const table = ev.Backend.sockTable(&group.shared);
+    const shard = table.shardForFd(fd);
+    const start = Timestamp.now(.monotonic);
+    while (start.untilNow(.monotonic).toMilliseconds() < 2000) {
+        {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            if (shard.map.getPtr(@bitCast(fd))) |entry| {
+                if (entry.read_waiters.head != null) return;
+            }
+        }
+        os.time.sleep(.fromMilliseconds(1));
+    }
+    return error.Timeout;
+}
+
+test "runtime: sockets of a loop group keep working after the runtime whose loop watched them leaves" {
+    if (!multi_executor) return error.SkipZigTest;
+    // The kqueue and epoll backends share a socket table, io_uring does not.
+    if (comptime !@hasDecl(ev.Backend, "sockTable")) return error.SkipZigTest;
+    if (builtin.os.tag == .linux and zio_options.backend != .epoll) return error.SkipZigTest;
+
+    const net = @import("net.zig");
+    const os_net = @import("os/net.zig");
+    const watched = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer os_net.close(watched[0]);
+    defer os_net.close(watched[1]);
+    const later = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer os_net.close(later[0]);
+    defer os_net.close(later[1]);
+
+    var group: ev.LoopGroup = .{ .allocator = std.testing.allocator };
+    const first = try Runtime.init(std.testing.allocator, .{
+        .enable_main_executor = false,
+        .loop_group = &group,
+    });
+    var first_left = false;
+    defer if (!first_left) first.deinit();
+    const second = try Runtime.init(std.testing.allocator, .{
+        .enable_main_executor = false,
+        .loop_group = &group,
+    });
+    defer second.deinit();
+
+    const Reader = struct {
+        fn run(fd: os_net.fd_t) !void {
+            var buf: [1]u8 = undefined;
+            var iov: [1]os.iovec = undefined;
+            _ = try net.readBuf(fd, .fromSlice(&buf, &iov), .fromMilliseconds(5000));
+        }
+    };
+    const byte = [_]os.iovec_const{os.iovecConstFromSlice("x")};
+
+    // A read that waits makes the loop it waits on the socket's owner.
+    for ([_][2]os_net.fd_t{ watched, later }) |pair| {
+        var reading = try first.spawn(Reader.run, .{pair[0]});
+        try waitForSocketReader(&group, pair[0]);
+        _ = try os_net.send(pair[1], &byte, .{});
+        try reading.join();
+    }
+
+    var waiting = try second.spawn(Reader.run, .{watched[0]});
+    try waitForSocketReader(&group, watched[0]);
+    first.deinit();
+    first_left = true;
+    _ = try os_net.send(watched[1], &byte, .{});
+    try waiting.join();
+
+    var reading = try second.spawn(Reader.run, .{later[0]});
+    try waitForSocketReader(&group, later[0]);
+    _ = try os_net.send(later[1], &byte, .{});
+    try reading.join();
+}
+
+test "runtime: a runtime shuts down right after another runtime's loop wakes its task" {
+    if (!multi_executor) return error.SkipZigTest;
+    if (comptime !@hasDecl(ev.Backend, "sockTable")) return error.SkipZigTest;
+    if (builtin.os.tag == .linux and zio_options.backend != .epoll) return error.SkipZigTest;
+
+    const net = @import("net.zig");
+    const os_net = @import("os/net.zig");
+    const pair = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer os_net.close(pair[0]);
+    defer os_net.close(pair[1]);
+
+    var group: ev.LoopGroup = .{ .allocator = std.testing.allocator };
+    const owner = try Runtime.init(std.testing.allocator, .{
+        .enable_main_executor = false,
+        .loop_group = &group,
+    });
+    defer owner.deinit();
+
+    const Reader = struct {
+        /// Untimed, so the loop that services the read wakes the task. A
+        /// timed one finishes on the loop of its timer.
+        fn run(fd: os_net.fd_t) !void {
+            var buf: [1]u8 = undefined;
+            var iov: [1]os.iovec = undefined;
+            _ = try net.readBuf(fd, .fromSlice(&buf, &iov), .none);
+        }
+    };
+    const byte = [_]os.iovec_const{os.iovecConstFromSlice("x")};
+
+    // The owner's loop waits on the socket first, and keeps it.
+    var owning = try owner.spawn(Reader.run, .{pair[0]});
+    try waitForSocketReader(&group, pair[0]);
+    _ = try os_net.send(pair[1], &byte, .{});
+    try owning.join();
+
+    for (0..5) |_| {
+        const woken = try Runtime.init(std.testing.allocator, .{
+            .enable_main_executor = false,
+            .loop_group = &group,
+        });
+        var reading = try woken.spawn(Reader.run, .{pair[0]});
+        try waitForSocketReader(&group, pair[0]);
+        _ = try os_net.send(pair[1], &byte, .{});
+        try reading.join();
+        woken.deinit();
+    }
 }
 
 test "runtime: installs a SIGPIPE handler while the disposition is default" {
