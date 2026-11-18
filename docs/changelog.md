@@ -25,6 +25,11 @@ All notable changes to this project will be documented in this file.
   `Loop.hasPendingWork` tells whether the next poll has work that needs no wait, and
   `Loop.updateNow` refreshes the snapshot that `Loop.now` returns.
 
+- Added `Executor.tick`, to drive an executor from a host's own event loop one pass at a
+  time. A tick is `Executor.run` with the new `RunMode.once`. A tick from inside one of
+  the executor's own tasks returns `error.AlreadyRunning`. See the new Host Event Loop
+  page.
+
 ### Changed
 
 - Tasks are allocated with the runtime's allocator instead of a mutex-protected pool
