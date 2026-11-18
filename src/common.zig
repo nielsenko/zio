@@ -890,6 +890,14 @@ pub fn timedWaitForIoClock(c: *ev.Completion, timeout: Timeout, clock: Clock) (T
     var group = ev.Group.init(.race);
     var timer = ev.Timer.initClock(timeout, clock);
 
+    // Both members finish in place. Deferred, an operation the backend
+    // completes at submit would finish only at the next poll. The group
+    // reports the result, and a callback the caller left would run inside
+    // loop.add.
+    c.callback = null;
+    c.flags = .{ .defer_callback = false };
+    timer.c.flags = .{ .defer_callback = false };
+
     // The operation is submitted first, so one that is ready at once
     // completes without arming the timer.
     group.add(&timer.c);
