@@ -20,6 +20,9 @@ All notable changes to this project will be documented in this file.
   the driver, for example to have it cancel one of its operations, without parking an
   `ev.Async` in the queue. Added the `zio.Interruptible` error set.
 
+- Added `Loop.adoptThread` and `Loop.releaseThread`, to move a loop's debug-only
+  ownership check to another thread.
+
 ### Changed
 
 - Tasks are allocated with the runtime's allocator instead of a mutex-protected pool
