@@ -25,6 +25,10 @@ All notable changes to this project will be documented in this file.
   `Loop.hasPendingWork` tells whether the next poll has work that needs no wait, and
   `Loop.updateNow` refreshes the snapshot that `Loop.now` returns.
 
+- Added `Loop.adoptWakeThread`, to send IOCP wakes to the thread a host waits on when that
+  is not the thread that ticks. A poll that waits on another thread takes them for that
+  wait.
+
 ### Changed
 
 - Tasks are allocated with the runtime's allocator instead of a mutex-protected pool
