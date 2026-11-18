@@ -289,8 +289,9 @@ pub const LoopState = struct {
     pub const wake_loop: u32 = 1;
     pub const wake_async: u32 = 2;
     pub const wake_cancel: u32 = 4;
-    /// Set by the loop just before a blocking backend poll. The top bit,
-    /// apart from the request bits below it.
+    /// Set by the loop just before a blocking backend poll, and by
+    /// `Loop.prepareHostWait`. The top bit, apart from the request bits
+    /// below it.
     pub const sleeping: u32 = 1 << 31;
     const wake_mask: u32 = wake_loop | wake_async | wake_cancel;
 
@@ -693,6 +694,16 @@ pub const Loop = struct {
     /// must not read from it.
     pub fn hostHandle(self: *const Loop) ?net.fd_t {
         return self.backend.hostHandle();
+    }
+
+    /// Announces a wait on `hostHandle`. Until the next poll, a `wake`
+    /// makes the handle readable. Returns false when a wake came in since
+    /// the last poll, or when the backend has changes that only a poll
+    /// hands to the kernel, and the host ticks instead of waiting. Assumes
+    /// no poll runs at the same time.
+    pub fn prepareHostWait(self: *Loop) bool {
+        const woken = self.state.wake_requested.fetchOr(LoopState.sleeping, .acq_rel) & LoopState.wake_mask != 0;
+        return !woken and !self.backend.hasPendingChanges();
     }
 
     /// How long a host may wait before it ticks again, or null when
@@ -1572,11 +1583,17 @@ pub const Loop = struct {
     /// can all shorten the wait; they never lengthen it.
     pub fn poll(self: *Loop, wait_cap: Duration) !void {
         std.debug.assert(self.state.initialized);
+        // A host that announced a wait on `hostHandle` wakes for what sits in
+        // the backend: a wake, or the readiness of a socket no operation
+        // waits on. A done loop has nothing to wait for, but it still polls
+        // the backend once to take those. Left there, they keep the handle
+        // readable, and each wait of the host ends at once.
+        const host_waited = self.state.wake_requested.load(.acquire) & LoopState.sleeping != 0;
         // A done loop still hands the backend's queued changes to the
         // kernel. No wake reaches a host waiting on `hostHandle` through a
         // waker that io_uring has yet to arm.
         const idle = self.done();
-        if (idle and (self.state.stopped or !self.backend.hasPendingChanges())) return;
+        if (idle and (self.state.stopped or !(host_waited or self.backend.hasPendingChanges()))) return;
 
         const wait = wait_cap.value != 0 and !idle;
 
@@ -1611,8 +1628,9 @@ pub const Loop = struct {
         // Skip the backend poll when not waiting and there's nothing to retrieve.
         // This avoids syscall overhead for pure CPU-bound workloads.
         // A host that waits on `hostHandle` needs queued registrations in
-        // the kernel first.
-        const should_poll = wait or self.backend.hasInflight() or self.backend.hasPendingChanges();
+        // the kernel first. After an announced wait a wake may sit in the
+        // backend, and polling takes it, so the handle goes quiet.
+        const should_poll = wait or self.backend.hasInflight() or self.backend.hasPendingChanges() or host_waited;
         if (should_poll and timeout.value != 0) {
             // Announce the sleep, so wakers know a syscall is needed from
             // here on. A request that got in first means there is no sleep.
@@ -1653,6 +1671,28 @@ pub const Loop = struct {
 
 test {
     _ = @import("tests.zig");
+}
+
+test "Loop.poll: a loop with nothing to do takes a wake a host waited for, and the host handle goes quiet" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // The IOCP handle is a completion port, which has no readiness.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fd = loop.hostHandle() orelse return error.SkipZigTest;
+    try std.testing.expect(loop.done());
+    // A new io_uring loop arms its waker in the first poll.
+    if (!loop.prepareHostWait()) {
+        try loop.poll(.zero);
+        try std.testing.expect(loop.prepareHostWait());
+    }
+    loop.wake();
+    try std.testing.expect(try hostHandleReadable(fd, 0));
+
+    try loop.poll(.zero);
+
+    try std.testing.expect(loop.prepareHostWait());
+    try std.testing.expect(!try hostHandleReadable(fd, 0));
 }
 
 test "Loop.poll: a loop with nothing to do hands the backend's queued changes to the kernel" {
@@ -1696,4 +1736,70 @@ test "Loop.nextTimerDeadline: a far real-clock timer bounds the host's wait by t
     loop.setTimer(&timer, .{ .duration = .fromSeconds(600) });
     defer _ = loop.clearTimer(&timer);
     try std.testing.expect(loop.nextTimerDeadline().?.value <= loop.wall_clock_cap.value);
+}
+
+test "Loop.prepareHostWait: a wake from another thread makes the host handle readable" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const fd = loop.hostHandle() orelse return error.SkipZigTest;
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+    try loop.poll(.zero);
+
+    try std.testing.expect(loop.prepareHostWait());
+    const thread = try std.Thread.spawn(.{}, Loop.wake, .{&loop});
+    defer thread.join();
+    const start = Timestamp.now(.monotonic);
+    try std.testing.expect(try hostHandleReadable(fd, 2000));
+    // poll checks the handle once more as its timeout ends, so a handle that
+    // turned readable without waking the poll passes the check above. Only
+    // the time it took tells a wake from a timeout.
+    try std.testing.expect(start.untilNow(.monotonic).toMilliseconds() < 1000);
+}
+
+test "Loop.prepareHostWait: a wake before the host announces its wait means poll again" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+    try loop.poll(.zero);
+
+    loop.wake();
+
+    try std.testing.expect(!loop.prepareHostWait());
+    try loop.poll(.zero);
+    try std.testing.expect(loop.prepareHostWait());
+}
+
+test "Loop.poll: the poll after a wake leaves the host handle quiet" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const fd = loop.hostHandle() orelse return error.SkipZigTest;
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+    try loop.poll(.zero);
+    try std.testing.expect(loop.prepareHostWait());
+    loop.wake();
+    try std.testing.expect(try hostHandleReadable(fd, 0));
+
+    try loop.poll(.zero);
+
+    try std.testing.expect(loop.prepareHostWait());
+    try std.testing.expect(!try hostHandleReadable(fd, 0));
+}
+
+/// Whether `fd` is readable within `timeout_ms`.
+fn hostHandleReadable(fd: net.fd_t, timeout_ms: i32) !bool {
+    var fds = [_]net.pollfd{.{ .fd = fd, .events = net.POLL.IN, .revents = 0 }};
+    return try net.poll(&fds, timeout_ms) == 1;
 }
