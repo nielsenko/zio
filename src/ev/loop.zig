@@ -618,6 +618,18 @@ pub const Loop = struct {
         if (in_debug_mode) std.debug.assert(current_loop == self);
     }
 
+    /// Makes the calling thread the loop's owner for the debug-only
+    /// ownership checks.
+    pub fn adoptThread(self: *Loop) void {
+        if (in_debug_mode) current_loop = self;
+    }
+
+    /// Ends the calling thread's ownership. Asserts it is the owner.
+    pub fn releaseThread(self: *Loop) void {
+        self.assertOwnThread();
+        if (in_debug_mode) current_loop = null;
+    }
+
     pub fn stop(self: *Loop) void {
         self.state.stopped = true;
     }

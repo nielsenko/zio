@@ -30,6 +30,9 @@ All notable changes to this project will be documented in this file.
   the executor's own tasks returns `error.AlreadyRunning`. See the new Host Event Loop
   page.
 
+- Added `Loop.adoptThread` and `Loop.releaseThread`, to move a loop's debug-only
+  ownership check to another thread.
+
 ### Changed
 
 - Tasks are allocated with the runtime's allocator instead of a mutex-protected pool
@@ -103,6 +106,12 @@ All notable changes to this project will be documented in this file.
   and not `ConnectionTimedOut`.
 
 - Fixed a crash when `std.Io.swapCancelProtection` unblocked cancellation that was not blocked.
+
+- Fixed an executor thread on macOS keeping its alternate signal stack installed after the
+  runtime freed it, because macOS refused the disable call.
+
+- Fixed an executor thread replacing the alternate signal stack that `std.Thread` gave it
+  with a smaller one.
 
 ## [0.20.1] - 2026-11-12
 
