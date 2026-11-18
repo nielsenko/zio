@@ -414,6 +414,77 @@ test "AcceptHints: insert, find and remove across collisions" {
     try std.testing.expect(t.contains(100 + AcceptHints.size));
 }
 
+test "io_uring: a shared ring submits again what fails after another thread submitted it" {
+    if (options.io_uring_single_issuer) return error.SkipZigTest;
+    const E = linux.E;
+    const canceled = -@as(i32, @backingInt(E.CANCELED));
+    const fault = -@as(i32, @backingInt(E.FAULT));
+    const child = -@as(i32, @backingInt(E.CHILD));
+
+    const Loop = @import("../../loop.zig").Loop;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const engine = switch (loop.backend.engine) {
+        .io_uring => |*engine| engine,
+        .epoll => return error.SkipZigTest,
+    };
+
+    // This thread queues both, and another thread's enter submits them.
+    var read: Completion = .init(.net_recv);
+    var wait: Completion = .init(.process_wait);
+    engine.recordSubmitter(&read);
+    engine.recordSubmitter(&wait);
+    engine.recordEnter();
+    engine.enter_tid +%= 1;
+    try std.testing.expect(engine.submitterLeft(&read, canceled));
+    try std.testing.expect(engine.submitterLeft(&read, fault));
+    try std.testing.expect(!engine.submitterLeft(&read, child));
+    try std.testing.expect(!engine.submitterLeft(&read, -@as(i32, @backingInt(E.IO))));
+    try std.testing.expect(engine.submitterLeft(&wait, child));
+
+    // The second time, from this thread, the result stands.
+    engine.recordSubmitter(&read);
+    engine.recordEnter();
+    try std.testing.expect(!engine.submitterLeft(&read, canceled));
+    try std.testing.expect(!engine.submitterLeft(&read, fault));
+    // The wait is still the other thread's.
+    try std.testing.expect(engine.submitterLeft(&wait, child));
+
+    // A cancel zio asked for is the cancel the result reports.
+    engine.enter_tid +%= 1;
+    read.state.store(.{ .phase = .running, .cancel_requested = true }, .monotonic);
+    try std.testing.expect(!engine.submitterLeft(&read, canceled));
+}
+
+test "io_uring: a shared ring keeps the failure of what another thread only queued" {
+    if (options.io_uring_single_issuer or @import("builtin").single_threaded) return error.SkipZigTest;
+    const Loop = @import("../../loop.zig").Loop;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const engine = switch (loop.backend.engine) {
+        .io_uring => |*engine| engine,
+        .epoll => return error.SkipZigTest,
+    };
+
+    // No process is its own child, so the kernel answers -ECHILD.
+    var wait: ProcessWait = .init(linux.getpid());
+    if (!engine.supports(.process_wait, &wait)) return error.SkipZigTest;
+    loop.add(&wait.c);
+
+    const Poller = struct {
+        fn run(l: *Loop) void {
+            l.adoptThread();
+            l.poll(.zero) catch {};
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Poller.run, .{&loop});
+    thread.join();
+    try std.testing.expectEqual(.dead, wait.c.loadState().phase);
+    try std.testing.expectError(error.ProcessNotFound, wait.getResult());
+}
+
 test "io_uring: a waker poll the kernel ended is pending work until a poll arms it again" {
     const Loop = @import("../../loop.zig").Loop;
     const Timer = @import("../../completion.zig").Timer;
@@ -443,10 +514,26 @@ const Self = @This();
 
 const log = @import("../../../common.zig").log;
 
+/// Per-completion state, for `Completion.internal`.
+pub const CompletionData = struct {
+    /// On a shared ring, the backend's `enter_seq` when the request was
+    /// queued, see `submitterLeft`.
+    enter_seq: if (options.io_uring_single_issuer) void else u64 =
+        if (options.io_uring_single_issuer) {} else 0,
+};
+
 ring: linux.IoUring,
 waker_eventfd: i32,
 waker_needs_rearm: bool,
 pending: Queue(Completion) = .{},
+/// On a shared ring, the number of the next `io_uring_enter` that submits
+/// requests. The kernel ties a request to the thread of the enter that
+/// submits it, which need not be the thread that wrote the SQE.
+enter_seq: u64 = 0,
+/// The thread of the latest such enter.
+enter_tid: std.Thread.Id = 0,
+/// The number of the earliest enter since which only `enter_tid` has entered.
+enter_run_start: u64 = 0,
 /// Currently-armed absolute deadline (ns, in the clock's epoch) for the
 /// boot/real wall-clock timeout SQEs, or null if disarmed. Indexed by
 /// `wallIndex` (0 = boot, 1 = real).
@@ -636,14 +723,52 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
     // markCompletedFromBackend); EINTR resubmissions go through resubmit and
     // stay counted from their first submit.
     self.inflight += 1;
+    self.recordSubmitter(c);
     self.submitInner(state, op, c, true);
 }
 
 fn resubmit(self: *Self, state: *LoopState, c: *Completion) void {
     std.debug.assert(c.loadState().phase == .running);
+    self.recordSubmitter(c);
     switch (c.op) {
         inline else => |op| self.submitInner(state, op, c, false),
     }
+}
+
+fn recordSubmitter(self: *const Self, c: *Completion) void {
+    if (!options.io_uring_single_issuer) c.internal.enter_seq = self.enter_seq;
+}
+
+/// Counts an `io_uring_enter` that submits requests, even if the kernel
+/// takes none of them. A request left behind goes in with a later enter
+/// than its number says. At worst `submitterLeft` then has it submitted
+/// again.
+fn recordEnter(self: *Self) void {
+    if (options.io_uring_single_issuer) return;
+    const tid = std.Thread.getCurrentId();
+    if (tid != self.enter_tid) {
+        self.enter_tid = tid;
+        self.enter_run_start = self.enter_seq;
+    }
+    self.enter_seq += 1;
+}
+
+/// Whether `res` may be the kernel failing a request because the thread
+/// that submitted it exited: -ECANCELED for a request the exit canceled,
+/// and -EFAULT for one still to be issued from that thread's task work
+/// (io_should_terminate_tw, io_uring/io_uring.h). A waitid run without the
+/// thread finds none of its children, and fails with -ECHILD. A request
+/// this thread submitted keeps any of these, so a real result comes back
+/// from the second submission and stands. This thread submitted a request
+/// when no other thread has submitted any since that request was queued.
+fn submitterLeft(self: *const Self, c: *const Completion, res: i32) bool {
+    const code = res == -@as(i32, @backingInt(linux.E.CANCELED)) or
+        res == -@as(i32, @backingInt(linux.E.FAULT)) or
+        (res == -@as(i32, @backingInt(linux.E.CHILD)) and c.op == .process_wait);
+    return code and
+        !c.loadState().cancel_requested and
+        !(self.enter_tid == std.Thread.getCurrentId() and
+            c.internal.enter_seq >= self.enter_run_start);
 }
 
 /// `is_new` distinguishes the first submission (allocate op-owned resources)
@@ -1410,6 +1535,7 @@ pub fn cancel(self: *Self, _: *LoopState, target: *Completion) void {
 /// caller needs a fallback for that case.
 fn getSqe(self: *Self) ?*linux.io_uring_sqe {
     if (self.ring.get_sqe()) |sqe| return sqe else |_| {}
+    self.recordEnter();
     while (true) {
         _ = self.ring.submit() catch |err| switch (err) {
             error.SignalInterrupt => continue,
@@ -1486,6 +1612,7 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     const effective_timeout: Duration = if (self.armWaker()) timeout else .zero;
 
     const to_submit = self.ring.flush_sq();
+    if (to_submit > 0) self.recordEnter();
     var ts: linux.kernel_timespec = undefined;
     var arg: linux_os.io_uring_getevents_arg = .{
         .ts = if (effective_timeout.value == Duration.max.value) 0 else blk: {
@@ -1566,6 +1693,12 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
         // Handle EINTR by deferring to pending — resubmit after armWaker so the
         // waker always gets priority over EINTR resubmissions.
         if (cqe.res == -@as(i32, @backingInt(linux.E.INTR))) {
+            self.pending.push(completion);
+            continue;
+        }
+
+        // Submit it again.
+        if (!options.io_uring_single_issuer and self.submitterLeft(completion, cqe.res)) {
             self.pending.push(completion);
             continue;
         }
