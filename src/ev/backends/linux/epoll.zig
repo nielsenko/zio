@@ -45,6 +45,7 @@ pub const supports_recv_dontwait = true;
 
 pub fn capability(comptime op: Op) Support {
     return switch (op) {
+        .net_recv_multi => .no,
         .file_read_streaming, .file_write_streaming => .maybe,
         .net_send_file,
         .file_open,
@@ -210,8 +211,6 @@ pending_changes: usize = 0,
 epoll_pwait2_supported: bool = true,
 
 pub fn init(self: *Self, allocator: std.mem.Allocator, queue_size: u16, shared_state: *SharedState) !void {
-    shared_state.sock_table.acquire(allocator);
-    errdefer shared_state.sock_table.release();
     const rc = std.os.linux.epoll_create1(std.os.linux.EPOLL.CLOEXEC);
     const epoll_fd: i32 = switch (posix.errno(rc)) {
         .SUCCESS => @intCast(rc),
@@ -287,7 +286,6 @@ pub fn deinit(self: *Self) void {
     if (self.epoll_fd != -1) {
         _ = std.os.linux.close(self.epoll_fd);
     }
-    self.shared.sock_table.release();
 }
 
 /// See `Loop.hostHandle`.
@@ -608,6 +606,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
 
     switch (op) {
         .group, .timer, .async, .work => unreachable, // Managed by the loop
+        .net_recv_multi => unreachable, // The loop's fallback, see capability
 
         // Synchronous operations - complete immediately
         .net_open => {
@@ -647,7 +646,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
         .net_recvmmsg,
         .net_sendmsg,
         .net_sendmmsg,
-        => sockreg.submitIo(self, state, c),
+        => sockreg.submitIo(self, state, op, c),
         .net_poll => sockreg.submitPoll(self, state, c),
         .pipe_poll => {
             const data = c.cast(PipePoll);
@@ -851,8 +850,14 @@ fn handleEpollError(event: *const std.os.linux.epoll_event, comptime errnoToErro
     const has_error = (event.events & std.os.linux.EPOLL.ERR) != 0;
     const has_hup = (event.events & std.os.linux.EPOLL.HUP) != 0;
     if (!has_error and !has_hup) return null;
+    return socketError(eventFd(event), errnoToError);
+}
 
-    const sock_err = net.getSockError(eventFd(event)) catch return error.Unexpected;
+/// The socket's pending error once epoll reported ERR or HUP. Out of line,
+/// or every arm of checkCompletion carries a getsockopt of its own.
+noinline fn socketError(fd: net.fd_t, comptime errnoToError: fn (net.E) anyerror) ?anyerror {
+    @branchHint(.cold);
+    const sock_err = net.getSockError(fd) catch return error.Unexpected;
     if (sock_err == 0) return null; // No actual error, caller should retry operation
     return errnoToError(@fromBackingInt(@intCast(sock_err)));
 }

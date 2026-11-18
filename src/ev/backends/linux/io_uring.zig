@@ -47,6 +47,7 @@ const NetBind = @import("../../completion.zig").NetBind;
 const NetListen = @import("../../completion.zig").NetListen;
 const NetConnect = @import("../../completion.zig").NetConnect;
 const NetAccept = @import("../../completion.zig").NetAccept;
+const NetRecvMulti = @import("../../completion.zig").NetRecvMulti;
 const NetRecv = @import("../../completion.zig").NetRecv;
 const NetSend = @import("../../completion.zig").NetSend;
 const NetRecvFrom = @import("../../completion.zig").NetRecvFrom;
@@ -97,6 +98,8 @@ pub const supports_recv_dontwait = true;
 
 pub fn capability(comptime op: Op) Support {
     return switch (op) {
+        // Needs the buffers of Loop.Options.recv_buffers.
+        .net_recv_multi => .maybe,
         // These opcodes postdate the minimum kernel accepted by ring setup and
         // are resolved from IORING_REGISTER_PROBE at runtime.
         .file_set_size, .process_wait => .maybe,
@@ -356,7 +359,9 @@ const AcceptHints = struct {
         return self.find(fd) != null;
     }
 
-    fn insert(self: *AcceptHints, fd: net.fd_t) void {
+    // Out of line, as the CQE loop calls both: the probes unroll over
+    // the whole table.
+    noinline fn insert(self: *AcceptHints, fd: net.fd_t) void {
         if (fd < 0) return;
         for (0..2) |_| {
             var i = home(fd);
@@ -372,7 +377,7 @@ const AcceptHints = struct {
         }
     }
 
-    fn remove(self: *AcceptHints, fd: net.fd_t) void {
+    noinline fn remove(self: *AcceptHints, fd: net.fd_t) void {
         var hole = self.find(fd) orelse return;
         var j = hole;
         while (true) {
@@ -508,6 +513,10 @@ shared_state: *SharedState,
 /// when nothing can arrive.
 inflight: usize = 0,
 accept_hints: AcceptHints = .{},
+/// The provided buffer ring a multishot NetRecvMulti receives into, with
+/// the allocator of its memory. See initRecvBuffers.
+recv_buffers: ?linux.IoUring.BufferGroup = null,
+recv_buffers_gpa: std.mem.Allocator = undefined,
 
 pub fn init(self: *Self, _: std.mem.Allocator, queue_size: u16, shared_state: *SharedState) !void {
     var flags: u32 = 0;
@@ -580,6 +589,9 @@ pub fn supports(self: *const Self, comptime op: Op, _: *op.toType()) bool {
     if (comptime op == .process_wait) {
         return self.shared_state.waitid_support.load(.monotonic) == .yes;
     }
+    if (comptime op == .net_recv_multi) {
+        return self.recv_buffers != null;
+    }
     @compileError("unhandled runtime io_uring capability: " ++ @tagName(op));
 }
 
@@ -593,7 +605,37 @@ fn ringFromMasterFd(master_fd: i32, flags: u32, queue_size: u16) !linux.IoUring 
     return try linux.IoUring.init_params(queue_size, &params);
 }
 
+/// The group id of the provided buffer ring, unique in the ring.
+const recv_buffer_group: u16 = 1;
+
+/// Registers `count` buffers of `size` bytes as the ring a multishot
+/// NetRecvMulti receives into. error.Unsupported before Linux 6.0, which
+/// added the multishot receive.
+pub fn initRecvBuffers(self: *Self, gpa: std.mem.Allocator, count: u16, size: u32) !void {
+    if (!kernelAtLeast(6, 0)) return error.Unsupported;
+    self.recv_buffers = try linux.IoUring.BufferGroup.init(&self.ring, gpa, recv_buffer_group, size, count);
+    self.recv_buffers_gpa = gpa;
+}
+
+/// Whether initRecvBuffers set up the buffer ring.
+pub fn hasRecvBuffers(self: *const Self) bool {
+    return self.recv_buffers != null;
+}
+
+fn kernelAtLeast(major: u32, minor: u32) bool {
+    var uts: linux.utsname = undefined;
+    if (linux.errno(linux.uname(&uts)) != .SUCCESS) return false;
+    const release = std.mem.sliceTo(&uts.release, 0);
+    var parts = std.mem.splitScalar(u8, release, '.');
+    const have_major = std.fmt.parseInt(u32, parts.next() orelse return false, 10) catch return false;
+    const minor_text = parts.next() orelse return false;
+    const minor_end = std.mem.indexOfNone(u8, minor_text, "0123456789") orelse minor_text.len;
+    const have_minor = std.fmt.parseInt(u32, minor_text[0..minor_end], 10) catch return false;
+    return have_major > major or (have_major == major and have_minor >= minor);
+}
+
 pub fn deinit(self: *Self) void {
+    if (self.recv_buffers) |*group| group.deinit(self.recv_buffers_gpa);
     _ = linux.close(self.waker_eventfd);
     const master_fd = self.shared_state.master_fd.load(.seq_cst);
     if (self.ring.fd == master_fd) {
@@ -792,6 +834,7 @@ fn submitInner(self: *Self, state: *LoopState, comptime op: Op, c: *Completion, 
             if (data.buffers.iovecs.len == 1) {
                 const iov = data.buffers.iovecs[0];
                 sqe.prep_recv(data.handle, iov.base[0..iov.len], recvFlagsToMsg(data.flags));
+                sqe.ioprio |= recvPollFirst(data.flags);
             } else {
                 data.internal.msg = .{
                     .name = null,
@@ -803,7 +846,17 @@ fn submitInner(self: *Self, state: *LoopState, comptime op: Op, c: *Completion, 
                     .flags = 0,
                 };
                 sqe.prep_recvmsg(data.handle, &data.internal.msg, recvFlagsToMsg(data.flags));
+                sqe.ioprio |= recvPollFirst(data.flags);
             }
+            sqe.user_data = @intFromPtr(c);
+        },
+        .net_recv_multi => {
+            const data = c.cast(NetRecvMulti);
+            const sqe = self.getSqeOrDefer(c) orelse return;
+            sqe.prep_rw(.RECV, data.handle, 0, 0, 0);
+            sqe.flags |= linux.IOSQE_BUFFER_SELECT;
+            sqe.buf_index = recv_buffer_group;
+            sqe.ioprio |= linux.IORING_RECV_MULTISHOT;
             sqe.user_data = @intFromPtr(c);
         },
         .net_send => {
@@ -870,6 +923,7 @@ fn submitInner(self: *Self, state: *LoopState, comptime op: Op, c: *Completion, 
             const sqe = self.getSqeOrDefer(c) orelse return;
             const cloexec_flag: u32 = if (data.control != null) linux.MSG.CMSG_CLOEXEC else 0;
             sqe.prep_recvmsg(data.handle, &data.internal.msg, recvFlagsToMsg(data.flags) | cloexec_flag);
+            sqe.ioprio |= recvPollFirst(data.flags);
             sqe.user_data = @intFromPtr(c);
         },
         .net_recvmmsg => {
@@ -1329,7 +1383,7 @@ fn netSendFileIssue(self: *Self, c: *Completion) void {
 /// Advance the sendfile chain on a CQE for its in-flight SQE. Issues the next
 /// step, or tears down and completes the op (via the storeResult arm) when the
 /// transfer is done, failed, or canceled.
-fn netSendFileAdvance(self: *Self, state: *LoopState, c: *Completion, res: i32) void {
+noinline fn netSendFileAdvance(self: *Self, state: *LoopState, c: *Completion, res: i32) void {
     const data = c.cast(NetSendFile);
 
     // Bytes a splice delivered to the socket count toward the result even
@@ -1647,6 +1701,12 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
             continue;
         }
 
+        // A multishot receive: every CQE but the last hands over a chunk.
+        if (completion.op == .net_recv_multi) {
+            self.netRecvMultiCqe(state, completion, cqe);
+            continue;
+        }
+
         // Store the result in the completion
         switch (completion.op) {
             .net_recvmmsg => storeRecvMmsgResult(completion, cqe.res, cqe.flags),
@@ -1671,6 +1731,34 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     // A fired wall timer is reported as a timeout so the loop re-runs
     // checkTimers and fires the due boot/real timers.
     return wall_fired;
+}
+
+/// One CQE of a multishot NetRecvMulti. A chunk goes to `on_data` and its
+/// buffer back to the ring. The receive stays armed while the kernel sets
+/// IORING_CQE_F_MORE, and is armed again when the kernel ended it for want
+/// of buffers or room. The end of the stream, an error or a cancel finishes
+/// the completion.
+fn netRecvMultiCqe(self: *Self, state: *LoopState, c: *Completion, cqe: linux.io_uring_cqe) void {
+    const data = c.cast(NetRecvMulti);
+    const group = &self.recv_buffers.?;
+    if (cqe.res > 0) {
+        // A positive result always selected a buffer.
+        const bytes = group.get(cqe) catch unreachable;
+        data.on_data(data, bytes);
+        group.put(cqe) catch unreachable;
+        if (cqe.flags & linux.IORING_CQE_F_MORE != 0) return;
+    } else if (cqe.res == 0) {
+        c.setResult(.net_recv_multi, {});
+        return state.markCompletedFromBackend(c);
+    } else if (cqe.res != -@as(i32, @backingInt(linux.E.NOBUFS))) {
+        c.setError(net.errnoToRecvError(@fromBackingInt(@intCast(-cqe.res))));
+        return state.markCompletedFromBackend(c);
+    }
+    if (c.loadState().cancel_requested) {
+        c.setError(error.Canceled);
+        return state.markCompletedFromBackend(c);
+    }
+    self.resubmit(state, c);
 }
 
 fn drainPending(self: *Self, state: *LoopState) void {
@@ -1742,6 +1830,14 @@ noinline fn storeResultSlow(self: *Self, c: *Completion, res: i32) void {
         .net_recv, .net_send, .net_accept, .file_read, .file_write => unreachable, // storeResult
         .group, .timer, .async, .work => unreachable,
         .net_open => unreachable,
+        // Reached from drainPending's cancel path. CQEs go to netRecvMultiCqe.
+        .net_recv_multi => {
+            if (res < 0) {
+                c.setError(net.errnoToRecvError(@fromBackingInt(@intCast(-res))));
+            } else {
+                c.setResult(.net_recv_multi, {});
+            }
+        },
         // Reached from drainPending's cancel path; CQEs take the reap loop's
         // own call to these.
         .net_recvmmsg => storeRecvMmsgResult(c, res, 0),
@@ -2113,7 +2209,7 @@ fn statxTimeToNanos(ts: linux.statx_timestamp) i64 {
     return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
-fn storeRecvMmsgResult(c: *Completion, res: i32, _: u32) void {
+noinline fn storeRecvMmsgResult(c: *Completion, res: i32, _: u32) void {
     const data = c.cast(NetRecvMmsg);
     if (res < 0) {
         c.setError(net.errnoToRecvError(@fromBackingInt(@intCast(-res))));
@@ -2150,7 +2246,7 @@ fn storeRecvMmsgResult(c: *Completion, res: i32, _: u32) void {
 /// sent, so it is dropped the way sendmmsg drops one: the short count makes the
 /// caller re-submit the rest, and that reports it. A canceled op sends nothing
 /// more.
-fn storeSendMmsgResult(c: *Completion, res: i32) void {
+noinline fn storeSendMmsgResult(c: *Completion, res: i32) void {
     const data = c.cast(NetSendMmsg);
     if (res < 0) {
         c.setError(net.errnoToSendError(@fromBackingInt(@intCast(-res))));
@@ -2177,6 +2273,11 @@ fn recvFlagsToMsg(flags: net.RecvFlags) u32 {
     // attempt is posted as the CQE instead of arming poll.
     if (flags.dontwait) msg_flags |= linux.MSG.DONTWAIT;
     return msg_flags;
+}
+
+/// The SQE `ioprio` bits for `flags.poll_first`.
+fn recvPollFirst(flags: net.RecvFlags) u16 {
+    return if (flags.poll_first) linux.IORING_RECVSEND_POLL_FIRST else 0;
 }
 
 fn sendFlagsToMsg(flags: net.SendFlags) u32 {

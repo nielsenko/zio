@@ -40,6 +40,21 @@ All notable changes to this project will be documented in this file.
   `zio_options`). Turned off, io_uring rings are created without `SINGLE_ISSUER` and
   `DEFER_TASKRUN`, so a host can drive a loop from different threads, one at a time.
 
+- Added `ip6_only` to `IpAddress.ListenOptions` and `IpAddress.BindOptions`, to set
+  `IPV6_V6ONLY` on an IPv6 socket. Off, the socket also takes IPv4 peers, which Windows
+  refuses by default. OpenBSD can't turn it off, and fails with
+  `error.OptionNotSupported`.
+
+- Added the `stack_high_water` option (`-Dstack_high_water=true`, or in `zio_options`).
+  Turned on, each stack is filled with a pattern when a task gets it, and
+  `StackPool.highWater` reports the deepest stack use seen, to size
+  `RuntimeOptions.stack_pool.committed_size` from a measurement.
+
+- Added `RuntimeOptions.loop_group`, to let runtimes share a caller-owned `LoopGroup`. A
+  stream accepted on one runtime can then be read on another, which IOCP needs, since a
+  socket stays bound to one completion port. `LoopGroup.allocator` allocates what the
+  group's loops share, and a runtime may leave the group before the others.
+
 ### Changed
 
 - Tasks woken by I/O completions are scheduled as each completion is processed again,
