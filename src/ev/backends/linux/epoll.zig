@@ -531,7 +531,9 @@ const epoll_bit_out: u32 = linux.EPOLL.OUT;
 
 fn dirBit(dir: sockreg.Dir) u32 {
     return switch (dir) {
-        .read => epoll_bit_in,
+        // IN is set for bytes and for the end of the stream alike. RDHUP
+        // tells them apart, see `readEnded`.
+        .read => epoll_bit_in | linux.EPOLL.RDHUP,
         .write => epoll_bit_out,
     };
 }
@@ -565,6 +567,12 @@ pub fn unregisterCleanup(self: *Self, fd: NetHandle) void {
 pub fn probeEvent(fd: NetHandle, dir: sockreg.Dir) linux.epoll_event {
     _ = dir;
     return .{ .data = .{ .u64 = sockData(fd) }, .events = 0 };
+}
+
+/// Whether `event` says the stream ended or failed, so a read no longer
+/// waits. Called by sockreg.service.
+pub fn readEnded(event: *const linux.epoll_event) bool {
+    return event.events & (linux.EPOLL.RDHUP | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0;
 }
 
 /// Drop one inflight op. Called via LoopState.markCompletedFromBackend from
@@ -631,7 +639,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
         .net_recvmmsg,
         .net_sendmsg,
         .net_sendmmsg,
-        => sockreg.submitIo(self, state, c),
+        => sockreg.submitIo(self, state, op, c),
         .net_poll => sockreg.submitPoll(self, state, c),
         .pipe_poll => {
             const data = c.cast(PipePoll);
@@ -777,7 +785,7 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
             const sock_fd = eventFd(&event);
             const ev = event.events;
             const err_hup = ev & (linux.EPOLL.ERR | linux.EPOLL.HUP);
-            if ((ev & linux.EPOLL.IN) != 0 or err_hup != 0)
+            if ((ev & (linux.EPOLL.IN | linux.EPOLL.RDHUP)) != 0 or err_hup != 0)
                 sockreg.service(self, state, sock_fd, .read, &event);
             if ((ev & linux.EPOLL.OUT) != 0 or err_hup != 0)
                 sockreg.service(self, state, sock_fd, .write, &event);
