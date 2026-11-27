@@ -26,6 +26,7 @@ const os = @import("../os/root.zig");
 const net = @import("../os/net.zig");
 const Loop = @import("loop.zig").Loop;
 const Completion = @import("completion.zig").Completion;
+const single_owner = @import("completion.zig").single_owner;
 const Op = @import("completion.zig").Op;
 const NetConnect = @import("completion.zig").NetConnect;
 const NetAccept = @import("completion.zig").NetAccept;
@@ -100,6 +101,16 @@ const shard_count = 64; // power of two
 pub const Shard = struct {
     mutex: os.Mutex = .init(),
     map: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+
+    /// With `single_owner` the table belongs to one loop, and only the thread
+    /// driving that loop reads or writes it, so there is nothing to lock.
+    pub fn lock(self: *Shard) void {
+        if (!single_owner) self.mutex.lock();
+    }
+
+    pub fn unlock(self: *Shard) void {
+        if (!single_owner) self.mutex.unlock();
+    }
 };
 
 /// Sharded fd -> Entry table shared by every loop in a group. Loops acquire it
@@ -221,9 +232,9 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
     const table = &self.shared.sock_table;
     const shard = table.shardForFd(fd);
 
-    shard.mutex.lock();
+    shard.lock();
     const gop = shard.map.getOrPut(table.allocator, @as(u32, @bitCast(fd))) catch {
-        shard.mutex.unlock();
+        shard.unlock();
         log.err("sock registration table OOM", .{});
         completion.setError(error.Unexpected);
         state.markCompletedFromBackend(completion);
@@ -239,7 +250,7 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
     if (ready.*) {
         ready.* = false;
         if (created and entry.isEmpty()) _ = shard.map.remove(@as(u32, @bitCast(fd)));
-        shard.mutex.unlock();
+        shard.unlock();
         return .retry;
     }
 
@@ -248,7 +259,7 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
         const other_owned_here = entry.ownerPtr(other(dir)).* == self_opaque;
         if (!self.registerSocket(fd, dir, other_owned_here)) {
             if (created and entry.isEmpty()) _ = shard.map.remove(@as(u32, @bitCast(fd)));
-            shard.mutex.unlock();
+            shard.unlock();
             completion.setError(error.Unexpected);
             state.markCompletedFromBackend(completion);
             return .failed;
@@ -266,7 +277,7 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
     completion.prev = null;
     completion.next = null;
     entry.waiters(dir).push(completion);
-    shard.mutex.unlock();
+    shard.unlock();
     return .parked;
 }
 
@@ -276,9 +287,9 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
 pub fn service(self: anytype, state: anytype, fd: net.fd_t, dir: Dir, event: anytype) void {
     const Backend = @TypeOf(self.*);
     const shard = self.shared.sock_table.shardForFd(fd);
-    shard.mutex.lock();
+    shard.lock();
     const entry = shard.map.getPtr(@as(u32, @bitCast(fd))) orelse {
-        shard.mutex.unlock();
+        shard.unlock();
         return;
     };
 
@@ -307,7 +318,7 @@ pub fn service(self: anytype, state: anytype, fd: net.fd_t, dir: Dir, event: any
             },
         }
     }
-    shard.mutex.unlock();
+    shard.unlock();
 
     while (to_finish.pop()) |c| {
         state.markCompletedFromBackend(c);
@@ -335,8 +346,8 @@ pub fn detach(self: anytype, target: *Completion) bool {
     const fd = netHandle(target);
     const dir = dirForOp(target);
     const shard = self.shared.sock_table.shardForFd(fd);
-    shard.mutex.lock();
-    defer shard.mutex.unlock();
+    shard.lock();
+    defer shard.unlock();
     if (target.has_result) return false;
     // A live parked op always has an entry: detach only runs while the op is not
     // yet completed (loop.cancel and cancelLocal both bail on the `.completed`
@@ -359,7 +370,7 @@ pub fn detach(self: anytype, target: *Completion) bool {
 /// the software bookkeeping (for all loops at once) plus this loop's poller entry.
 pub fn unregister(self: anytype, fd: net.fd_t) void {
     const shard = self.shared.sock_table.shardForFd(fd);
-    shard.mutex.lock();
+    shard.lock();
     if (shard.map.getPtr(@as(u32, @bitCast(fd)))) |entry| {
         // Closing an fd with ops still parked on it would orphan those
         // completions (removed here without finishing) and leak their
@@ -370,7 +381,7 @@ pub fn unregister(self: anytype, fd: net.fd_t) void {
         std.debug.assert(entry.waiters(.write).head == null);
     }
     _ = shard.map.remove(@as(u32, @bitCast(fd)));
-    shard.mutex.unlock();
+    shard.unlock();
     self.unregisterCleanup(fd);
 }
 
