@@ -656,7 +656,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
         .net_recvmmsg,
         .net_sendmsg,
         .net_sendmmsg,
-        => sockreg.submitIo(self, state, c),
+        => sockreg.submitIo(self, state, op, c),
         .net_poll => sockreg.submitPoll(self, state, c),
 
         .pipe_poll,
@@ -712,7 +712,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
             };
             data.internal.offset = data.offset;
             data.internal.remaining = @intCast(@min(@as(u64, data.remaining), file_size -| data.offset));
-            sockreg.submitIo(self, state, c);
+            sockreg.submitIo(self, state, op, c);
         },
     }
 }
