@@ -704,8 +704,36 @@ pub const Loop = struct {
     /// A descriptor that is readable when the loop has events, for a host
     /// to wait on between ticks. Null on a backend that has none. The host
     /// must not read from it.
+    ///
+    /// On IOCP it is the completion port. The host posts each entry it
+    /// dequeues back with `PostQueuedCompletionStatus`, and waits
+    /// alertably, since a `wake` arrives as an APC.
     pub fn hostHandle(self: *const Loop) ?net.fd_t {
         return self.backend.hostHandle();
+    }
+
+    /// Sends cross-thread wakes to the calling thread. Only IOCP wakes a
+    /// thread, and this does nothing elsewhere. Another thread may be in a
+    /// poll, and the wakes stay with the caller when that poll ends.
+    /// Assumes no other thread calls it at the same time.
+    pub fn adoptWakeThread(self: *Loop) void {
+        self.backend.adoptWakeThread();
+    }
+
+    /// The wake target `borrowWakeThread` replaced. Only IOCP has one.
+    const WakeLoan = if (@hasDecl(Backend, "WakeLoan")) Backend.WakeLoan else void;
+    const no_wake_loan: WakeLoan = if (WakeLoan == void) {} else null;
+
+    /// `adoptWakeThread` until `returnWakeThread`.
+    fn borrowWakeThread(self: *Loop) WakeLoan {
+        if (WakeLoan == void) return {};
+        return self.backend.borrowWakeThread();
+    }
+
+    /// Gives the wakes back, unless another thread adopted them meanwhile.
+    fn returnWakeThread(self: *Loop, loan: WakeLoan) void {
+        if (WakeLoan == void) return;
+        self.backend.returnWakeThread(loan);
     }
 
     /// Announces a wait on `hostHandle`. Until the next poll, a `wake`
@@ -1643,6 +1671,11 @@ pub const Loop = struct {
         // the kernel first. After an announced wait a wake may sit in the
         // backend, and polling takes it, so the handle goes quiet.
         const should_poll = wait or self.backend.hasInflight() or self.backend.hasPendingChanges() or host_waited;
+        // IOCP wakes a thread, and the host may have pointed the wakes at
+        // another one. Take them before announcing the sleep. A wake after
+        // the poll leaves a request that `prepareHostWait` sees.
+        const wake_loan = if (should_poll and timeout.value != 0) self.borrowWakeThread() else no_wake_loan;
+        defer self.returnWakeThread(wake_loan);
         if (should_poll and timeout.value != 0) {
             // Announce the sleep, so wakers know a syscall is needed from
             // here on. A request that got in first means there is no sleep.
@@ -1755,6 +1788,8 @@ test "Loop.prepareHostWait: a wake from another thread makes the host handle rea
     var loop: Loop = undefined;
     try loop.init(.{});
     defer loop.deinit();
+    // The IOCP handle is a completion port, which has no readiness.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fd = loop.hostHandle() orelse return error.SkipZigTest;
     // A loop with nothing to do skips its poll.
     var keep_alive: Timer = .init(.{ .duration = .zero });
@@ -1794,6 +1829,8 @@ test "Loop.poll: the poll after a wake leaves the host handle quiet" {
     var loop: Loop = undefined;
     try loop.init(.{});
     defer loop.deinit();
+    // The IOCP handle is a completion port, which has no readiness.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fd = loop.hostHandle() orelse return error.SkipZigTest;
     // A loop with nothing to do skips its poll.
     var keep_alive: Timer = .init(.{ .duration = .zero });
@@ -1814,4 +1851,66 @@ test "Loop.poll: the poll after a wake leaves the host handle quiet" {
 fn hostHandleReadable(fd: net.fd_t, timeout_ms: i32) !bool {
     var fds = [_]net.pollfd{.{ .fd = fd, .events = net.POLL.IN, .revents = 0 }};
     return try net.poll(&fds, timeout_ms) == 1;
+}
+
+test "Loop.adoptWakeThread: a wake ends the wait of the thread that adopted the wakes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const Host = struct {
+        /// Waits on the port as a host does, alertably.
+        fn wait(host_loop: *Loop, waiting: *os.ResetEvent, elapsed_ms: *u64) void {
+            host_loop.adoptWakeThread();
+            _ = host_loop.prepareHostWait();
+            waiting.set();
+            var entries: [1]os.windows.OVERLAPPED_ENTRY = undefined;
+            var removed: u32 = 0;
+            const start = Timestamp.now(.monotonic);
+            _ = os.windows.GetQueuedCompletionStatusEx(host_loop.hostHandle().?, &entries, 1, &removed, 2000, os.windows.TRUE);
+            elapsed_ms.* = start.untilNow(.monotonic).toMilliseconds();
+        }
+    };
+    var waiting: os.ResetEvent = .init();
+    var elapsed_ms: u64 = 0;
+    const host = try std.Thread.spawn(.{}, Host.wait, .{ &loop, &waiting, &elapsed_ms });
+    waiting.wait();
+    loop.wake();
+    host.join();
+    // The host thread is gone, so the wakes come back here.
+    loop.adoptWakeThread();
+    try std.testing.expect(elapsed_ms < 1000);
+}
+
+test "Loop.poll: gives the wakes back to the thread a host gave them to" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // A loop with nothing to do skips its poll.
+    var keep_alive: Timer = .init(.{ .duration = .zero });
+    loop.setTimer(&keep_alive, .{ .duration = .fromSeconds(60) });
+    defer _ = loop.clearTimer(&keep_alive);
+
+    const Host = struct {
+        /// Takes the wakes, as a host's waiting thread does, and stays
+        /// alive until the test is done with its id.
+        fn wait(host_loop: *Loop, adopted: *os.ResetEvent, done: *os.ResetEvent) void {
+            host_loop.adoptWakeThread();
+            adopted.set();
+            done.wait();
+        }
+    };
+    var adopted: os.ResetEvent = .init();
+    var done: os.ResetEvent = .init();
+    const host = try std.Thread.spawn(.{}, Host.wait, .{ &loop, &adopted, &done });
+    defer host.join();
+    defer done.set();
+    adopted.wait();
+    const host_thread = loop.backend.wake_thread_id;
+
+    try loop.poll(.fromMilliseconds(10));
+
+    try std.testing.expectEqual(host_thread, loop.backend.wake_thread_id);
 }
