@@ -41,6 +41,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- A blocking task canceled while its function was blocked in a cancelable syscall was
+  never freed when the runtime was deinitialized before the canceling loop polled again.
+
 - A group spawn that failed with `error.RuntimeShutdown` freed the task even when a
   concurrent `Group.cancel` had already taken it from the group, which then canceled and
   released the freed task. The task is now freed by whichever of the two drops the last

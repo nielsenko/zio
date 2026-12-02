@@ -477,6 +477,21 @@ pub const LoopState = struct {
         }
     }
 
+    /// Unlink every entry and fire its release hook, without signaling.
+    /// `Loop.deinit` calls it, since no tick is left to sweep the list.
+    /// Loop-thread only.
+    fn dropResends(self: *LoopState) void {
+        while (self.cancel_resend) |node| {
+            self.cancel_resend = node.resend_next;
+            node.resend_next = null;
+            node.resend_key = null;
+            if (node.resend_release) |release| {
+                node.resend_release = null;
+                release(node);
+            }
+        }
+    }
+
     /// Re-send `SIGURG` to every still-blocked canceling worker, dropping any
     /// that have acknowledged. Called once per `tick`. Loop-thread only.
     fn sweepResend(self: *LoopState) void {
@@ -587,6 +602,9 @@ pub const Loop = struct {
     pub fn deinit(self: *Loop) void {
         self.assertOwnThread();
         if (in_debug_mode) current_loop = null;
+        // A canceled blocking task holds a reference until its resend entry
+        // is dropped, and its worker can acknowledge after the last tick.
+        self.state.dropResends();
         // Handles still armed (the loop was stopped) can be notified at any
         // time; turn new notifiers away from the loop and wait out the ones
         // in flight.
