@@ -20,6 +20,11 @@ All notable changes to this project will be documented in this file.
   the driver, for example to have it cancel one of its operations, without parking an
   `ev.Async` in the queue. Added the `zio.Interruptible` error set.
 
+- Added `Loop.hostHandle`, `Loop.nextTimerDeadline` and `Loop.prepareHostWait`, for a host
+  that polls a loop from its own event loop and waits there between polls.
+  `Loop.hasPendingWork` tells whether the next poll has work that needs no wait, and
+  `Loop.updateNow` refreshes the snapshot that `Loop.now` returns.
+
 ### Changed
 
 - Tasks are allocated with the runtime's allocator instead of a mutex-protected pool
