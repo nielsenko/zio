@@ -1567,9 +1567,16 @@ pub const Loop = struct {
     /// can all shorten the wait; they never lengthen it.
     pub fn poll(self: *Loop, wait_cap: Duration) !void {
         std.debug.assert(self.state.initialized);
-        if (self.done()) return;
+        // A host that announced a wait on `hostHandle` wakes for what sits in
+        // the backend: a wake, or the readiness of a socket no operation
+        // waits on. A done loop has nothing to wait for, but it still polls
+        // the backend once to take those. Left there, they keep the handle
+        // readable, and each wait of the host ends at once.
+        const host_waited = self.state.wake_requested.load(.acquire) & LoopState.sleeping != 0;
+        const idle = self.done();
+        if (idle and (self.state.stopped or !host_waited)) return;
 
-        const wait = wait_cap.value != 0;
+        const wait = wait_cap.value != 0 and !idle;
 
         self.state.updateNow();
         const timer_result = self.checkTimers();
@@ -1604,7 +1611,6 @@ pub const Loop = struct {
         // A host that waits on `hostHandle` needs queued registrations in
         // the kernel first. After an announced wait a wake may sit in the
         // backend, and polling takes it, so the handle goes quiet.
-        const host_waited = self.state.wake_requested.load(.acquire) & LoopState.sleeping != 0;
         const should_poll = wait or self.backend.hasInflight() or self.backend.hasPendingChanges() or host_waited;
         if (should_poll and timeout.value != 0) {
             // Announce the sleep, so wakers know a syscall is needed from
@@ -1646,6 +1652,28 @@ pub const Loop = struct {
 
 test {
     _ = @import("tests.zig");
+}
+
+test "Loop.poll: a loop with nothing to do takes a wake a host waited for, and the host handle goes quiet" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    // The IOCP handle is a completion port, which has no readiness.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fd = loop.hostHandle() orelse return error.SkipZigTest;
+    try std.testing.expect(loop.done());
+    // A new io_uring loop arms its waker in the first poll.
+    if (!loop.prepareHostWait()) {
+        try loop.poll(.zero);
+        try std.testing.expect(loop.prepareHostWait());
+    }
+    loop.wake();
+    try std.testing.expect(try hostHandleReadable(fd, 0));
+
+    try loop.poll(.zero);
+
+    try std.testing.expect(loop.prepareHostWait());
+    try std.testing.expect(!try hostHandleReadable(fd, 0));
 }
 
 test "Loop.nextTimerDeadline: a canceled worker still blocked bounds the host's wait" {
