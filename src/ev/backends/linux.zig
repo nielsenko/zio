@@ -83,6 +83,9 @@ pub fn Backend(comptime mode: Mode) type {
             epoll: Epoll.SharedState = .{},
         };
 
+        /// The engine's waker. `wake` runs on any thread and reads only
+        /// this, since the loop thread writes `engine`.
+        waker_eventfd: i32 = -1,
         engine: union(Engine) {
             io_uring: IoUring,
             epoll: Epoll,
@@ -117,6 +120,7 @@ pub fn Backend(comptime mode: Mode) type {
             try engine.init(allocator, queue_size, &shared_state.io_uring);
             self.* = .{ .engine = .{ .io_uring = engine } };
             shared_state.selection = .io_uring;
+            self.waker_eventfd = engine.waker_eventfd;
         }
 
         fn initEpoll(
@@ -129,6 +133,7 @@ pub fn Backend(comptime mode: Mode) type {
             try engine.init(allocator, queue_size, &shared_state.epoll);
             self.* = .{ .engine = .{ .epoll = engine } };
             shared_state.selection = .epoll;
+            self.waker_eventfd = engine.waker_eventfd;
         }
 
         pub fn init(
@@ -205,14 +210,9 @@ pub fn Backend(comptime mode: Mode) type {
         }
 
         pub fn wake(self: *Self, state: *LoopState) void {
-            switch (mode) {
-                .io_uring => self.engine.io_uring.wake(state),
-                .epoll => self.engine.epoll.wake(state),
-                .auto => switch (self.engine) {
-                    .io_uring => |*engine| engine.wake(state),
-                    .epoll => |*engine| engine.wake(state),
-                },
-            }
+            _ = state;
+            // Any thread may call this, so it keeps off `engine`.
+            os.posix.eventfd_write(self.waker_eventfd, 1) catch {};
         }
 
         pub fn syncWallTimer(self: *Self, clock: Clock, deadline: ?u64) bool {
