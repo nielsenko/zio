@@ -162,6 +162,17 @@ fn eventIsSocket(event: *const linux.epoll_event) bool {
     return (event.data.u64 & sock_tag) != 0;
 }
 
+/// The data of a registration that the host made on the loop's epoll for a
+/// thread of its own, such as one that waits with `takeEvents`. A poll
+/// passes over its events.
+pub const host_tag: u64 = 1 << 33;
+
+/// Waits on `epoll_fd` from a thread other than the loop's, for events that
+/// it then hands to the loop's thread as `prefetched`. -1 waits for good.
+pub fn takeEvents(epoll_fd: i32, into: []linux.epoll_event, timeout_ms: i32) usize {
+    return linux.epoll_wait(epoll_fd, into.ptr, @intCast(into.len), timeout_ms);
+}
+
 pub const ProcessWaitData = struct {
     pidfd: posix.fd_t = -1,
 };
@@ -204,6 +215,10 @@ waker_eventfd: i32 = -1,
 wall_timerfd: [2]i32 = .{ -1, -1 },
 wall_armed: [2]?u64 = .{ null, null },
 events: []std.os.linux.epoll_event,
+/// Events that another thread took from `epoll_fd` with `takeEvents`, which
+/// the next poll handles before its own. With no wait asked for, that poll
+/// makes no system call.
+prefetched: []const std.os.linux.epoll_event = &.{},
 queue_size: u16,
 pending_changes: usize = 0,
 /// Whether epoll_pwait2 (nanosecond timeout, Linux 5.11+) is available. Set to
@@ -593,6 +608,31 @@ pub fn hasPendingChanges(self: *const Self) bool {
     return false;
 }
 
+/// From a thread that took `event` with `takeEvents`: latches the edges of
+/// a socket that no op waits for, as a poll would. True when the event
+/// needs nothing more, so the loop's thread need not have it.
+pub fn latchIdle(self: *Self, event: *const linux.epoll_event) bool {
+    if (!eventIsSocket(event)) return false;
+    const fd = eventFd(event);
+    const ev = event.events;
+    const err_hup = ev & (linux.EPOLL.ERR | linux.EPOLL.HUP);
+    // Each way the event reports has to be idle for it to need nothing
+    // more. A way it latched before one that waits gets latched again by
+    // the poll, which is the same.
+    if ((ev & (linux.EPOLL.IN | linux.EPOLL.RDHUP)) != 0 or err_hup != 0) {
+        if (!sockreg.latchIdle(self, fd, .read)) return false;
+    }
+    if ((ev & linux.EPOLL.OUT) != 0 or err_hup != 0) {
+        if (!sockreg.latchIdle(self, fd, .write)) return false;
+    }
+    return true;
+}
+
+/// Whether the next poll has `prefetched` events to handle.
+pub fn hasPrefetched(self: *const Self) bool {
+    return self.prefetched.len > 0;
+}
+
 /// Submit a completion to the backend - infallible.
 /// On error, completes the operation immediately with error.Unexpected.
 /// `op` is `c.op`, passed at compile time so each op compiles to its own
@@ -776,14 +816,25 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     // Reset pending changes counter before poll (less aggressive)
     self.pending_changes = 0;
 
+    const prefetched = self.prefetched;
+    self.prefetched = &.{};
+    const prefetched_fired = try self.handleEvents(state, prefetched);
+    if (prefetched.len > 0 and timeout.value == 0) return prefetched_fired;
+
     const n = try self.waitEvents(timeout);
 
     if (n == 0) {
         return true; // Timed out
     }
 
+    return try self.handleEvents(state, self.events[0..n]) or prefetched_fired;
+}
+
+/// Finishes what `events` complete. True when a wall timer fired.
+fn handleEvents(self: *Self, state: *LoopState, events: []const linux.epoll_event) !bool {
     var wall_fired = false;
-    for (self.events[0..n]) |event| {
+    for (events) |event| {
+        if (event.data.u64 & host_tag != 0) continue;
         // Sockets (single-owner path): service the ready directions. ERR/HUP is
         // delivered to both so a pending op on either side returns the error.
         if (eventIsSocket(&event)) {

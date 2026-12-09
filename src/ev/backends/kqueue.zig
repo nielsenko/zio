@@ -204,7 +204,7 @@ const NOTE_TRIGGER: u32 = 0x01000000;
 
 /// The event of this backend's kqueue. Darwin's is the one `kevent64` takes,
 /// and a kqueue takes one form of the call for its whole life.
-const Kevent = if (builtin.os.tag.isDarwin()) extern struct {
+pub const Kevent = if (builtin.os.tag.isDarwin()) extern struct {
     ident: u64,
     filter: i16,
     flags: u16,
@@ -225,7 +225,7 @@ comptime {
 /// a zero timespec for a wait and parks the thread when the queue is empty.
 /// That call took 15 us on macOS 26.7 on an Intel CPU, and the same look
 /// with KEVENT_FLAG_IMMEDIATE took 0.5 us.
-fn kevent(
+pub fn kevent(
     kq: c_int,
     changelist: [*]const Kevent,
     nchanges: c_int,
@@ -256,6 +256,17 @@ const delete_marker: usize = std.math.maxInt(usize);
 // udata == 0).
 const sock_marker: usize = std.math.maxInt(usize) - 1;
 
+/// udata of a registration that the host made on the loop's kqueue for a
+/// thread of its own, such as one that waits with `takeEvents`. A poll
+/// passes over its events.
+pub const host_marker: usize = std.math.maxInt(usize) - 2;
+
+/// Waits on `kq` from a thread other than the loop's, for events that it
+/// then hands to the loop's thread as `prefetched`. Changes nothing.
+pub fn takeEvents(kq: c_int, into: []Kevent, timeout: ?*const std.c.timespec) c_int {
+    return kevent(kq, &.{}, 0, into.ptr, @intCast(into.len), timeout);
+}
+
 // Persistent edge-triggered (EV_CLEAR) interest for sockets: a fd/direction is
 // added to its owner loop's kqueue once and stays registered for the fd's life.
 // Edge-triggered is safe because submit() drains the socket to EAGAIN first.
@@ -285,6 +296,10 @@ waker_ident: usize = undefined,
 poll_queue: std.AutoHashMapUnmanaged(u64, PollEntry) = .empty,
 change_buffer: std.ArrayList(Kevent) = .empty,
 events: []Kevent,
+/// Events that another thread took from `kqueue_fd` with `takeEvents`,
+/// which the next poll handles before its own. With no change to hand the
+/// kernel and no wait asked for, that poll makes no system call.
+prefetched: []const Kevent = &.{},
 /// Currently-armed absolute deadline (ns in the boot epoch) for the boot
 /// EVFILT_TIMER, or null if disarmed. Darwin only.
 wall_armed: ?u64 = null,
@@ -663,6 +678,20 @@ pub fn hasPendingChanges(self: *const Self) bool {
     return self.change_buffer.items.len > 0;
 }
 
+/// From a thread that took `event` with `takeEvents`: latches the edge of
+/// a socket that no op waits for, as a poll would. True when the event
+/// needs nothing more, so the loop's thread need not have it.
+pub fn latchIdle(self: *Self, event: *const Kevent) bool {
+    if (event.udata != sock_marker) return false;
+    const dir: sockreg.Dir = if (event.filter == std.c.EVFILT.READ) .read else .write;
+    return sockreg.latchIdle(self, @intCast(event.ident), dir);
+}
+
+/// Whether the next poll has `prefetched` events to handle.
+pub fn hasPrefetched(self: *const Self) bool {
+    return self.prefetched.len > 0;
+}
+
 /// Submit a completion to the backend - infallible.
 /// On error, completes the operation immediately with error.Unexpected.
 /// `op` is `c.op`, passed at compile time so each op compiles to its own
@@ -821,7 +850,11 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
         break :blk &timeout_spec;
     } else null;
 
+    const prefetched = self.prefetched;
+    self.prefetched = &.{};
+    const prefetched_fired = self.handleEvents(state, prefetched);
     const changes = self.change_buffer.items;
+    if (prefetched.len > 0 and changes.len == 0 and timeout.value == 0) return prefetched_fired;
     const rc = kevent(
         self.kqueue_fd,
         changes.ptr,
@@ -841,8 +874,13 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
         return true; // Timed out
     }
 
+    return self.handleEvents(state, self.events[0..n]) or prefetched_fired;
+}
+
+/// Finishes what `events` complete. True when a wall timer fired.
+fn handleEvents(self: *Self, state: *LoopState, events: []const Kevent) bool {
     var wall_fired = false;
-    for (self.events[0..n]) |event| {
+    for (events) |event| {
         // Check if this is the async wakeup user event
         if (event.filter == EVFILT_USER and event.ident == self.waker_ident) {
             continue;
@@ -865,7 +903,7 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
             continue;
         }
 
-        if (event.udata == delete_marker) continue;
+        if (event.udata == delete_marker or event.udata == host_marker) continue;
 
         // Sockets (single-owner path): the filter tells us the direction; ERR/EOF
         // is delivered to the waiter, which surfaces it via its syscall.

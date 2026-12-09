@@ -273,6 +273,19 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
 /// Service ready waiters for one (fd, dir) on the owner loop. Runs each waiter's
 /// syscall under the shard lock (non-blocking), collects the finished ones, then
 /// completes them after unlocking (completing can resume a fiber re-entrantly).
+/// What `service` does for an edge that no op waits for, from any thread:
+/// latches it for the next parker. False when an op waits, and the edge is
+/// the loop's to service.
+pub fn latchIdle(self: anytype, fd: net.fd_t, dir: Dir) bool {
+    const shard = self.shared.sock_table.shardForFd(fd);
+    shard.lock();
+    defer shard.unlock();
+    const entry = shard.map.getPtr(@as(u32, @bitCast(fd))) orelse return true;
+    if (entry.waiters(dir).head != null) return false;
+    entry.readyPtr(dir).* = true;
+    return true;
+}
+
 pub fn service(self: anytype, state: anytype, fd: net.fd_t, dir: Dir, event: anytype) void {
     const Backend = @TypeOf(self.*);
     const shard = self.shared.sock_table.shardForFd(fd);

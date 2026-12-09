@@ -1701,6 +1701,13 @@ pub const Loop = struct {
     /// in between caps the wait at that duration.
     /// Timer deadlines, pending completions, and the loop's `max_wait` option
     /// can all shorten the wait; they never lengthen it.
+    /// Whether the backend holds events that another thread took for this
+    /// loop, which the next poll handles.
+    pub fn hasPrefetched(self: *const Loop) bool {
+        if (comptime !@hasDecl(Backend, "hasPrefetched")) return false;
+        return self.backend.hasPrefetched();
+    }
+
     pub fn poll(self: *Loop, wait_cap: Duration) !void {
         std.debug.assert(self.state.initialized);
         // A host that announced a wait on `hostHandle` wakes for what sits in
@@ -1713,7 +1720,8 @@ pub const Loop = struct {
         // kernel. No wake reaches a host waiting on `hostHandle` through a
         // waker that io_uring has yet to arm.
         const idle = self.done();
-        if (idle and (self.state.stopped or !(host_waited or self.backend.hasPendingChanges()))) return;
+        const prefetched = self.hasPrefetched();
+        if (idle and (self.state.stopped or !(host_waited or prefetched or self.backend.hasPendingChanges()))) return;
 
         const wait = wait_cap.value != 0 and !idle;
 
@@ -1750,7 +1758,7 @@ pub const Loop = struct {
         // A host that waits on `hostHandle` needs queued registrations in
         // the kernel first. After an announced wait a wake may sit in the
         // backend, and polling takes it, so the handle goes quiet.
-        const should_poll = wait or self.backend.hasInflight() or self.backend.hasPendingChanges() or host_waited;
+        const should_poll = wait or prefetched or self.backend.hasInflight() or self.backend.hasPendingChanges() or host_waited;
         if (should_poll and timeout.value != 0) {
             // Announce the sleep, so wakers know a syscall is needed from
             // here on. A request that got in first means there is no sleep.
