@@ -265,6 +265,21 @@ pub fn park(self: anytype, state: anytype, fd: net.fd_t, completion: *Completion
             return .failed;
         }
         owner.* = self_opaque;
+    } else if (comptime @hasDecl(@TypeOf(self.*), "rearmsOnPark")) {
+        if (@TypeOf(self.*).rearmsOnPark(dir)) {
+            // The registration went quiet after its last edge.
+            const other_owned_here = entry.ownerPtr(other(dir)).* == owner.*;
+            const armed = if (owner.* == self_opaque)
+                self.registerSocket(fd, dir, other_owned_here)
+            else
+                @TypeOf(self.*).registerSocketOn(@ptrCast(@alignCast(owner.*.?)), fd, dir, other_owned_here);
+            if (!armed) {
+                shard.unlock();
+                completion.setError(error.Unexpected);
+                state.markCompletedFromBackend(completion);
+                return .failed;
+            }
+        }
     }
 
     // The completion stays owned by its submitting loop: its `loop` field, timeout
@@ -316,6 +331,14 @@ pub fn service(self: anytype, state: anytype, fd: net.fd_t, dir: Dir, event: any
                 std.debug.assert(!c.has_result);
                 break; // drained to EAGAIN for this direction
             },
+        }
+    }
+    // An op that still waits needs the next edge, which a registration
+    // that went quiet after this one would not report.
+    if (comptime @hasDecl(@TypeOf(self.*), "rearmsOnPark")) {
+        if (@TypeOf(self.*).rearmsOnPark(dir) and entry.waiters(dir).head != null) {
+            const other_owned_here = entry.ownerPtr(other(dir)).* == entry.ownerPtr(dir).*;
+            if (!self.registerSocket(fd, dir, other_owned_here)) log.err("sock table: could not arm a socket again for its waiter", .{});
         }
     }
     shard.unlock();
