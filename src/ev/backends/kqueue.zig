@@ -222,6 +222,24 @@ fn filterForDir(dir: sockreg.Dir) i16 {
     };
 }
 
+/// The flags of a socket's registration. A socket has room to write nearly
+/// always, and each acknowledgement that adds to it is an edge. So the
+/// write side goes quiet after one edge, and `sockreg.park` arms it again
+/// for a writer that waits. XNU enables a quiet registration again for
+/// EV_ENABLE only, not for another EV_ADD.
+fn flagsForDir(dir: sockreg.Dir) u16 {
+    return switch (dir) {
+        .read => std.c.EV.ADD | std.c.EV.CLEAR,
+        .write => std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.CLEAR | std.c.EV.DISPATCH,
+    };
+}
+
+/// Whether a parker has to register `(fd, dir)` again, which `flagsForDir`
+/// leaves quiet after an edge.
+pub fn rearmsOnPark(dir: sockreg.Dir) bool {
+    return dir == .write;
+}
+
 // EVFILT_TIMER ident for the boot wall-clock timer (Darwin only). It has the
 // EVFILT_TIMER filter to itself, so a plain 0 ident doesn't collide with the
 // fd-based idents on the other filters.
@@ -543,7 +561,7 @@ fn ensureKevent(self: *Self, fd: NetHandle, dir: sockreg.Dir) bool {
     change.* = .{
         .ident = @intCast(fd),
         .filter = filterForDir(dir),
-        .flags = std.c.EV.ADD | std.c.EV.CLEAR,
+        .flags = flagsForDir(dir),
         .fflags = 0,
         .data = 0,
         .udata = sock_marker,
@@ -560,7 +578,7 @@ pub fn registerSocketOn(loop: *Loop, fd: NetHandle, dir: sockreg.Dir, other_owne
     const change: [1]std.c.Kevent = .{.{
         .ident = @intCast(fd),
         .filter = filterForDir(dir),
-        .flags = std.c.EV.ADD | std.c.EV.CLEAR,
+        .flags = flagsForDir(dir),
         .fflags = 0,
         .data = 0,
         .udata = sock_marker,
